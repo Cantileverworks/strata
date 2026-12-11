@@ -163,8 +163,8 @@ fn hint(names: []string): string {
     if (names.contains("get_time")) { s += " Use get_time for today's date or the time."; }
     if (names.contains("read_file")) { s += " list_files and read_file read the user's shared folder."; }
     if (names.contains("read_part")) { s += " A long page or file is stored in parts: find what you need with search_page and read it with read_part, rather than fetching or reading it again."; }
-    if (names.contains("run_code")) { s += " run_code runs code you write and gives you its output."; }
-    s += " Call a tool only when the user's request needs it: to say what tools you have, just list them, without calling any. After a tool's result, answer the user in your own words; do not repeat the result in tags.";
+    if (names.contains("run_code")) { s += " run_code runs code you write and gives you its output: asked to run some code, or something code can work out, write the program yourself and call run_code, without asking the user for it."; }
+    s += " Call a tool only when the user's request needs it: to say what tools you have, just list them, without calling any. Never show the user how a tool call would look: make the call. After a tool's result, answer the user in your own words; do not repeat the result in tags.";
     return s;
 }
 
