@@ -1516,6 +1516,8 @@ fn add_call(calls: *Json, body: string, names: *[]string) {
     if (!j.ok() || !j.is_object()) { return; }
     let fname = j.get("name").as_string();
     if (fname == "") { return; }
+    // a tool's definition written out (listing its tools), not a call to it
+    if (!j.has("arguments") && (j.has("description") || j.get("parameters").has("properties"))) { return; }
     let args = j.get("arguments");
     if (!args.is_object() && j.get("parameters").is_object()) { args = j.get("parameters"); }
     if (args.is_string()) {
@@ -1852,6 +1854,49 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
     let round = 0;
     let last = false;      // the tool rounds are used up: this generation is the answer
     let made: []string;    // calls run so far in this answer
+    // A web address or shared file the user names is read before the model
+    // answers, as if it had called the tool: small models often answer about
+    // it from memory instead.
+    if (len(builtin) > 0 && msgs.is_array() && msgs.len() > 0 && msgs.get(msgs.len() - 1).get("role").as_string() == "user") {
+        let pre = tools.named_targets(&srv.tc, content_text(msgs.get(msgs.len() - 1).get("content")));
+        let pcalls = json.array();
+        for (k, pre.len()) {
+            if (!builtin.contains(pre.get(k).get("name").as_string())) { continue; }
+            let pc = json.object();
+            pc.set("function", pre.get(k));
+            pcalls.push(pc);
+        }
+        if (pcalls.len() > 0) {
+            let am = json.object();
+            am.set("role", json.string("assistant"));
+            am.set("content", json.string(""));
+            am.set("tool_calls", pcalls);
+            msgs.push(am);
+            for (k, pcalls.len()) {
+                let f = pcalls.get(k).get("function");
+                let tn = f.get("name").as_string();
+                made.push(tools.call_key(tn, f.get("arguments")));
+                let t1: float = st_now_ms();
+                let res = tools.run(&srv.tc, &e.tk, tn, f.get("arguments"));
+                let tms: float = st_now_ms() - t1;
+                let targs = json.stringify(f.get("arguments"));
+                io.eprintln(term.dim(f"  named in the message, {tn}({targs}): {len(res)} bytes in {tms:.0} ms"));
+                let tm = json.object();
+                tm.set("role", json.string("tool"));
+                tm.set("content", json.string(res));
+                msgs.push(tm);
+                let u = json.object();
+                u.set("name", json.string(tn));
+                u.set("arguments", f.get("arguments"));
+                u.set("result", json.string(res));
+                used.push(u);
+                if (streaming) { api.send(&st, tool_chunk(kind, name, id, u)); }
+            }
+            let r2 = render_chat(&e.tp, msgs, extra_for(&g, tdefs, builtin));
+            if (r2.ok()) { text = r2.value(); }
+            round = 1;
+        }
+    }
     while (true) {
         let o1 = complete(srv, text, &g, kind, name, id, &st, streaming);
         oc.prompt_n += o1.prompt_n;

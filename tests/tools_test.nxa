@@ -105,6 +105,10 @@ fn main(args: []string): int {
     let dc: ToolCfg = tools.parse("default", "").value();
     check("default", tools.summary(&dc).substring(0, 42), "calculate, get_time, list_files, read_file");
 
+    check("named", json.stringify(tools.named_targets(&c, "Read tools.nxa and see https://example.com/a.")), "[{\"arguments\":{\"path\":\"tools.nxa\"},\"name\":\"read_file\"},{\"arguments\":{\"url\":\"https://example.com/a\"},\"name\":\"fetch_url\"}]");
+    check("named none", json.stringify(tools.named_targets(&c, "What is 2.5 times e.g. 3? nope.txt")), "[]");
+    check("named folder", json.stringify(tools.named_targets(&c, "open `native/strata_native.h`, please")), "[{\"arguments\":{\"path\":\"native/strata_native.h\"},\"name\":\"read_file\"}]");
+    check("named off", json.stringify(tools.named_targets(&dc, "https://example.com")), "[]");
     has("local blocked", tools.fetch_url(&c, &tk, "http://127.0.0.1:11434/api/tags"), "not fetched");
     has("lan blocked", tools.fetch_url(&c, &tk, "http://192.168.1.1/"), "not fetched");
     has("scheme", tools.fetch_url(&c, &tk, "file:///C:/Windows/win.ini"), "only http");

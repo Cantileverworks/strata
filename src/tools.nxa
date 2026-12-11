@@ -157,14 +157,19 @@ fn defs(c: *ToolCfg): Json {
 // Said after the tool list when built-in tools are on: small models are trained
 // to answer "I can't browse the internet", and need telling that here they can.
 fn hint(names: []string): string {
-    let s = "These tools are real: when you call one, it runs on the user's computer and its result comes back to you. Use them instead of saying you cannot do something.";
-    if (names.contains("fetch_url")) { s += " fetch_url gives you live access to the internet: when the user gives a web address or asks about a web page, call fetch_url instead of saying you cannot browse."; }
-    if (names.contains("calculate")) { s += " Use calculate for arithmetic rather than working it out yourself."; }
-    if (names.contains("get_time")) { s += " Use get_time for today's date or the time."; }
-    if (names.contains("read_file")) { s += " list_files and read_file read the user's shared folder."; }
-    if (names.contains("read_part")) { s += " A long page or file is stored in parts: find what you need with search_page and read it with read_part, rather than fetching or reading it again."; }
-    if (names.contains("run_code")) { s += " run_code runs code you write and gives you its output: asked to run some code, or something code can work out, write the program yourself and call run_code, without asking the user for it."; }
-    s += " Call a tool only when the user's request needs it: to say what tools you have, just list them, without calling any. Never show the user how a tool call would look: make the call. After a tool's result, answer the user in your own words; do not repeat the result in tags.";
+    // Kept short: every extra sentence made qwen2.5-coder:7b follow it less.
+    let s = "These tools are real: a call runs on the user's computer and its result comes back to you. Whenever a request needs one";
+    let uses = "";
+    if (names.contains("read_file") || names.contains("fetch_url")) { uses += " (a file or web address the user names"; }
+    if (names.contains("calculate")) { if (uses == "") { uses += " ("; } else { uses += ", "; } uses += "arithmetic"; }
+    if (names.contains("get_time")) { if (uses == "") { uses += " ("; } else { uses += ", "; } uses += "the date"; }
+    if (names.contains("run_code")) { if (uses == "") { uses += " ("; } else { uses += ", "; } uses += "running code"; }
+    if (uses != "") { uses += ")"; }
+    s += uses + ", call it instead of answering from memory or saying you cannot.";
+    if (names.contains("fetch_url")) { s += " fetch_url is live internet access."; }
+    if (names.contains("run_code")) { s += " Asked to run code you were not given, write it yourself."; }
+    if (names.contains("read_part")) { s += " Long pages and files are stored in parts: use search_page and read_part for the rest."; }
+    s += " After a result, tell the user what it shows. To say what tools you have, just list them. Make calls; never show how one would look.";
     return s;
 }
 
@@ -442,6 +447,55 @@ priv fn resolve(c: *ToolCfg, p0: string): Result[string] {
     if (real == "") { return err("no such file or folder: " + p0); }
     for (r in c.roots) { if (same_or_under(real, r)) { return ok(real); } }
     return err(p0 + " is outside the shared folder (" + c.roots[0] + ")");
+}
+
+// The web addresses and shared files a user's message names, as calls to make
+// before the model answers ({"name", "arguments"}, at most 2): small models
+// often answer about them from memory instead of calling a tool.
+fn named_targets(c: *ToolCfg, text: string): Json {
+    let out = json.array();
+    let seen: []string;
+    let cur = "";
+    let src = text + " ";
+    for (i, len(src)) {
+        let ch = src[i];
+        let sep = ch == ' ' || ch == '\n' || ch == '\t' || ch == '\r' || ch == '"' || ch == '\'' || ch == '`' || ch == '<' || ch == '>' || ch == '(' || ch == ')' || ch == '[' || ch == ']' || ch == ',' || ch == ';';
+        if (!sep) { cur += ch; continue; }
+        let w = cur;
+        cur = "";
+        while (len(w) > 0 && (w.ends_with(".") || w.ends_with(":") || w.ends_with("!") || w.ends_with("?"))) { w = w.substring(0, len(w) - 1); }
+        if (w == "" || seen.contains(w) || out.len() >= 2) { continue; }
+        let lw = w.lower();
+        if (lw.starts_with("http://") || lw.starts_with("https://")) {
+            if (c.web && len(w) > 10) {
+                seen.push(w);
+                let a = json.object();
+                a.set("url", json.string(w));
+                let call = json.object();
+                call.set("name", json.string("fetch_url"));
+                call.set("arguments", a);
+                out.push(call);
+            }
+            continue;
+        }
+        if (!c.files || is_absolute(w) || lw.contains("://")) { continue; }
+        // a file name: has a short extension, or a folder in it
+        let dot = w.last_index_of(".");
+        let ext = "";
+        if (dot > 0) { ext = w.substring(dot + 1, -1); }
+        let looks = w.contains("/") || (len(ext) >= 1 && len(ext) <= 6);
+        if (!looks) { continue; }
+        let r = resolve(c, w);
+        if (!r.ok() || file.isfile(r.value()) == 0) { continue; }
+        seen.push(w);
+        let a = json.object();
+        a.set("path", json.string(w));
+        let call = json.object();
+        call.set("name", json.string("read_file"));
+        call.set("arguments", a);
+        out.push(call);
+    }
+    return out;
 }
 
 // The path as the model should write it: relative to its shared folder.
