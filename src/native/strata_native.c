@@ -466,9 +466,9 @@ static void pool_run_chunks(int tid) {
     }
 }
 
+static int g_n_core_masks;     /* cores found for pinning (Windows only; 0 elsewhere) */
 #ifdef _WIN32
 static DWORD_PTR g_core_masks[ST_MAX_THREADS];
-static int g_n_core_masks;
 static void pin_thread(int tid) {
     if (tid < g_n_core_masks) SetThreadAffinityMask(GetCurrentThread(), g_core_masks[tid]);
 }
