@@ -58,6 +58,8 @@ typedef struct {
     int type;        /* for weights: the GGML type as stored (after any conversion) */
     int used;
     int host;        /* in system memory (sv_alloc_host), not VRAM */
+    uint8_t* map;    /* sv_alloc_host_mapped: where the CPU sees it */
+    int cached;      /* ... and CPU reads from it are cached (fast) */
 } sv_buffer;
 
 #define SV_MAX_BUFFERS 4096
@@ -540,9 +542,41 @@ int64_t sv_alloc_host(int64_t bytes) {
     return slot + 1;
 }
 
+/* Like sv_alloc_host, and mapped for the CPU as well: for weights that live in
+ * system memory and are copied to the GPU when it needs them, which the CPU can
+ * also read in place when the memory is cached (sv_host_cached). */
+int64_t sv_alloc_host_mapped(int64_t bytes) {
+    if (!V.ready || bytes <= 0 || V.recording || V.unified) return 0;
+    int slot = -1;
+    for (int i = 0; i < SV_MAX_BUFFERS; i++) if (!V.bufs[i].used) { slot = i; break; }
+    if (slot < 0) return 0;
+    int64_t size = (bytes + 255) & ~(int64_t)255;
+    sv_buffer* b = &V.bufs[slot];
+    uint32_t mt = UINT32_MAX;
+    const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    if (!create_raw_buffer(size, want, 1, &b->buf, &b->mem, &mt)) return 0;
+    void* p = NULL;
+    if (vkMapMemory(V.dev, b->mem, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS) {
+        vkDestroyBuffer(V.dev, b->buf, NULL);
+        vkFreeMemory(V.dev, b->mem, NULL);
+        return 0;
+    }
+    b->map = (uint8_t*)p;
+    b->cached = (V.memprops.memoryTypes[mt].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+    b->size = size;
+    b->used = 1;
+    b->type = -1;
+    b->host = 1;
+    return slot + 1;
+}
+
+uint8_t* sv_host_ptr(int64_t h) { sv_buffer* b = B(h); return b ? b->map : NULL; }
+int sv_host_cached(int64_t h) { sv_buffer* b = B(h); return b && b->map && b->cached; }
+
 void sv_free(int64_t h) {
     sv_buffer* b = B(h);
     if (!b) return;
+    if (b->map) vkUnmapMemory(V.dev, b->mem);
     vkDestroyBuffer(V.dev, b->buf, NULL);
     vkFreeMemory(V.dev, b->mem, NULL);
     if (!b->host) V.mine -= b->size;
@@ -662,6 +696,27 @@ static void repack_rows(const uint8_t* src, int type, int64_t rows, int64_t cols
         }
     }
 }
+
+/* Writes a matrix in the GPU layout into a mapped host buffer at byte `off`.
+ * Returns the bytes it takes (sv_weight_bytes), 0 when it does not fit. */
+int64_t sv_weights_into(int64_t h, int64_t off, const uint8_t* src, int type, int64_t rows, int64_t cols) {
+    sv_buffer* b = B(h);
+    int64_t total = sv_weight_bytes(type, rows, cols);
+    if (!b || !b->map || off + total > b->size) return 0;
+    float* tmp = (float*)malloc((size_t)cols * 4);
+    repack_rows(src, type, rows, cols, b->map + off, tmp);
+    free(tmp);
+    return total;
+}
+
+/* 1 when the GPU layout of a type is the GGUF one, so the CPU kernels can read it */
+int sv_same_layout(int type) {
+    return gpu_type(type) == type && (type == ST_Q4_K || type == ST_Q5_K || type == ST_F16 || type == ST_F32);
+}
+
+/* The type a buffer's weights are read as, for a buffer reused by several
+ * matrices (each copied in before its matmul). */
+void sv_set_weight_type(int64_t h, int type) { sv_buffer* b = B(h); if (b) b->type = gpu_type(type); }
 
 int64_t sv_upload_weights(const uint8_t* src, int type, int64_t rows, int64_t cols) {
     if (!V.ready) return 0;

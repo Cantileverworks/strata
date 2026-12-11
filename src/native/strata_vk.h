@@ -34,6 +34,12 @@ int         sv_read(int64_t buf, int64_t off, uint8_t* dst, int64_t n);
  * do not read directly are converted to Q8_0. 0 if out of memory. */
 int64_t     sv_upload_weights(const uint8_t* src, int type, int64_t rows, int64_t cols);
 int64_t     sv_weight_bytes(int type, int64_t rows, int64_t cols);   /* VRAM it will take */
+int64_t     sv_alloc_host_mapped(int64_t bytes);  /* sv_alloc_host, also mapped for the CPU; 0 on unified GPUs */
+uint8_t*    sv_host_ptr(int64_t buf);             /* where the CPU sees a mapped host buffer */
+int         sv_host_cached(int64_t buf);          /* 1 when CPU reads from it are cached (fast) */
+int64_t     sv_weights_into(int64_t buf, int64_t off, const uint8_t* src, int type, int64_t rows, int64_t cols);
+int         sv_same_layout(int type);             /* 1 when the CPU kernels can read the GPU layout */
+void        sv_set_weight_type(int64_t buf, int type);
 
 void        sv_begin(void);
 int         sv_end(void);                     /* submit, wait, deliver fetches. 1 on success */
