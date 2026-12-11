@@ -1,6 +1,6 @@
 # Strata
 
-Run large language models on your own machine, on big GPUs and small ones. Strata is written in [Nexa](../Nexa-Lang), with a C/Vulkan compute layer.
+Run large language models on your own machine, on big GPUs and small ones. Strata is written in [Nexa](https://github.com/Bobism-2009/Nexa-Lang), with a C/Vulkan compute layer.
 
 The name comes from how it keeps a conversation's memory (the KV cache): in **strata**, not as one block in VRAM.
 
