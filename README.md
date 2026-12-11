@@ -127,3 +127,13 @@ gen_test <model.gguf> <prompt|@file> <n> [batch] [top]           # STRATA_NGL, S
 - With partial offload the output head stays on the CPU. On cards where it doesn't fit, that costs about 20 ms per token.
 - Only Q4_K is repacked for the CPU. Q6_K and the other types use the original layout.
 - Environment switches for comparison and debugging: `STRATA_INT8=0` (float prompt matmuls), `STRATA_ATTN_PF=0` (the old attention kernel for prompts), `STRATA_NO_REPACK=1` (no CPU repacking), and `STRATA_VK_DEBUG=2` (GPU time per kernel).
+
+## License
+
+Strata is released under the [Cantilever License 1.0](LICENSE), copyright Cantileverworks.
+
+- You may use it for anything, including commercial products and services.
+- If you distribute a modified Strata, or run a modified Strata as a network service, you must publish your changes to Strata's own files under the same license.
+- Your own code that uses Strata, and the models and outputs you run through it, are not covered and can stay under your own terms.
+
+The Vulkan headers in `src/native/third_party/` keep their own licenses.

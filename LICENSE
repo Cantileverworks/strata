@@ -1,0 +1,131 @@
+Cantilever License
+Version 1.0
+
+Copyright (c) 2026 Cantileverworks
+
+1. Definitions
+
+"Licensor" means Cantileverworks.
+
+"Software" means the source code, shaders, scripts, documentation and other
+files that the Licensor distributes under this License, in source or compiled
+form.
+
+"Covered File" means any file of the Software, and any file that contains a
+portion of the Software, whether or not it has been modified.
+
+"Modification" means any change to a Covered File, including additions,
+deletions and translations, and any new file that copies substantial portions
+of a Covered File.
+
+"Larger Work" means a work that combines the Software, or a Modified version of
+it, with other material that is not a Covered File (for example an application
+that calls Strata, or links to it, as a library or tool).
+
+"Distribute" means to give, sell or otherwise transfer a copy of the Software,
+in source or compiled form, to anyone other than you or your own organization.
+
+"You" means the individual or legal entity exercising rights under this
+License.
+
+2. Grant of rights
+
+Subject to the conditions of this License, the Licensor grants You a worldwide,
+royalty-free, non-exclusive, irrevocable (except as stated in section 7)
+license to use, copy, modify, compile, run, publicly perform and Distribute the
+Software, for any purpose, including commercial purposes.
+
+3. Patent grant
+
+The Licensor grants You a worldwide, royalty-free, non-exclusive license under
+any patent claims the Licensor can license that are necessarily infringed by
+the Software as the Licensor provides it, to make, use, sell, offer for sale,
+import and otherwise transfer the Software. If You start a lawsuit claiming
+that the Software infringes a patent, every license granted to You under this
+License ends on the date that lawsuit is filed.
+
+4. Conditions for distribution
+
+When You Distribute the Software or a Modified version of it:
+
+  a. Notices. You must include a copy of this License, keep all copyright,
+     license and attribution notices found in the Covered Files, and not
+     remove or alter this License's terms.
+
+  b. Source of Covered Files. You must make the complete source code of every
+     Covered File You Distribute, including all of Your Modifications to them,
+     available under this License, at no charge beyond the reasonable cost of
+     providing it, for as long as You Distribute the Software. Providing a link
+     to a public repository holding that source satisfies this condition.
+
+  c. Marking changes. Modified Covered Files must carry a prominent notice
+     stating that You changed them, with the date of the change.
+
+  d. No further restrictions. You may not impose terms on recipients that
+     restrict the rights this License grants them for the Covered Files.
+
+5. Network use
+
+If You modify the Software and let people use that Modified version over a
+network (for example as a hosted service or an API) without Distributing it to
+them, You must offer those users the complete source code of the Modified
+Covered Files under this License, as described in section 4(b).
+
+6. Larger Works
+
+You may create a Larger Work and Distribute it under terms of Your choice,
+including closed-source and commercial terms, provided that the Covered Files
+within it, including Your Modifications to them, remain under this License and
+meet the conditions of sections 4 and 5. This License does not require You to
+release the source of files in a Larger Work that are not Covered Files.
+
+7. Termination
+
+Your rights under this License end automatically if You fail to comply with
+it. They are restored if You fix the failure within 30 days of becoming aware
+of it, unless the Licensor has notified You of the same failure more than once
+before. Licenses that people received from You under this License do not end
+because Your rights ended, as long as those people remain in compliance.
+
+8. Models and outputs
+
+This License covers the Software only. It grants no rights to, and places no
+conditions on, the language models You run with the Software, or the text and
+other output the Software produces. Those are governed by their own terms.
+
+9. Trademarks
+
+This License does not grant permission to use the names "Cantileverworks",
+"Cantilever" or "Strata", or any logos, except as needed to describe where the
+Software comes from and to reproduce the notices required by section 4(a).
+
+10. Third-party components
+
+Parts of the Software that come from third parties (such as the Vulkan headers
+in src/native/third_party/) remain under their own licenses, stated in those
+files. This License does not change those terms.
+
+11. Disclaimer of warranty
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+
+12. Limitation of liability
+
+IN NO EVENT SHALL THE LICENSOR OR ANY CONTRIBUTOR BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
+OR OTHER DEALINGS IN THE SOFTWARE.
+
+13. Contributions
+
+Unless You state otherwise in writing, any contribution You intentionally
+submit to the Licensor for inclusion in the Software is provided under this
+License.
+
+14. New versions
+
+The Licensor may publish revised versions of this License. You may use the
+Software under the version it was distributed with, or under any later version
+the Licensor publishes.
