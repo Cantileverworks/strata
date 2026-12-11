@@ -449,11 +449,56 @@ priv fn resolve(c: *ToolCfg, p0: string): Result[string] {
     return err(p0 + " is outside the shared folder (" + c.roots[0] + ")");
 }
 
-// The web addresses and shared files a user's message names, as calls to make
-// before the model answers ({"name", "arguments"}, at most 2): small models
-// often answer about them from memory instead of calling a tool.
+// A message that is a math expression ("what is" and "?" aside): the
+// expression exactly as the user wrote it, or "" when it is not one.
+fn math_of(text: string): string {
+    let s = text.trim();
+    let low = s.lower();
+    let lead = ["what is", "what's", "whats", "calculate", "compute", "evaluate", "solve", "work out"];
+    for (p in lead) {
+        if (low.starts_with(p)) { s = s.substring(len(p), -1).trim(); low = s.lower(); }
+    }
+    while (len(s) > 0 && (s.ends_with("?") || s.ends_with("=") || s.ends_with(".") || s.ends_with(":"))) { s = s.substring(0, len(s) - 1).trim(); }
+    if (len(s) < 3 || len(s) > 500) { return ""; }
+    // an operator between numbers, not just a number
+    let op = false;
+    let digit = false;
+    for (i, len(s)) {
+        let ch = s[i];
+        if (ch >= '0' && ch <= '9') { digit = true; }
+        if (i > 0 && (ch == '+' || ch == '*' || ch == '/' || ch == '^' || ch == '%' || ch == '-' || ch == '!')) { op = true; }
+        if (ch == '(' && i > 0) { op = true; }   // sqrt(2), log(8, 2)
+    }
+    if (!digit || !op) { return ""; }
+    // a date (2024-12-11, 12/11/2024) is not a sum to work out
+    let shape = "";
+    for (i, len(s)) {
+        let ch = s[i];
+        if (ch >= '0' && ch <= '9') { shape += "9"; } else { shape += ch; }
+    }
+    if (shape == "9999-99-99" || shape == "99/99/9999" || shape == "9/99/9999" || shape == "99/9/9999" || shape == "9/9/9999") { return ""; }
+    if (calculate(s).starts_with("error")) { return ""; }
+    return s;
+}
+
+// The web addresses and shared files a user's message names, and a message
+// that is a math expression, as calls to make before the model answers
+// ({"name", "arguments"}, at most 2): small models often answer about them from
+// memory, or copy an expression wrong, instead of calling a tool with it.
 fn named_targets(c: *ToolCfg, text: string): Json {
     let out = json.array();
+    if (c.calc) {
+        let m = math_of(text);
+        if (m != "") {
+            let a = json.object();
+            a.set("expression", json.string(m));
+            let call = json.object();
+            call.set("name", json.string("calculate"));
+            call.set("arguments", a);
+            out.push(call);
+            return out;
+        }
+    }
     let seen: []string;
     let cur = "";
     let src = text + " ";
