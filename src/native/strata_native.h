@@ -162,3 +162,12 @@ int64_t   st_next_id(void);                            /* process-unique, increa
 void      st_rope_table(const int32_t* pos, int n_tok, int n_rot, float theta, float freq_scale,
                         const float* ff, float* out);
 int       st_env_int(const char* name, int fallback);  /* integer environment variable */
+
+/* ---- JSON-constrained sampling (format json, tool calls) ------------------- */
+int64_t   st_json_new(int n_vocab);                     /* every token disallowed until set */
+void      st_json_set_token(int64_t h, int id, const char* s, int n);  /* the token's bytes */
+void      st_json_free(int64_t h);
+void      st_json_reset(int64_t h, int lead_ws);        /* expect a JSON object (lead_ws: a line break may come first) */
+int       st_json_feed(int64_t h, const char* s, int n);   /* 0 if the bytes are invalid */
+int       st_json_done(int64_t h);                      /* the object is complete */
+int       st_json_mask(int64_t h, float* logits, int n_vocab);  /* -1e30 on tokens that cannot follow */

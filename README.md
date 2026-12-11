@@ -140,12 +140,42 @@ for (;;) {
 
 Requests accept the usual options: `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty`, `seed`, `num_predict` / `max_tokens`, `stop`, and `system`. Between requests, the server keeps the conversation's KV cache. When the next request starts with the same tokens, as a chat's next turn does, only the new part is computed. Asking for another model unloads the current one first.
 
+### JSON replies
+
+Ask for `"format": "json"` (Ollama) or `"response_format": {"type": "json_object"}` (OpenAI) and the reply is always one valid JSON object. While it is written, every token that would break the JSON is ruled out before sampling, so the model can't add prose, a code fence, or a missing brace. Blank lines and runaway indentation are ruled out too. The check costs a few percent of generation speed (47 vs 48–50 tokens/s for the 7B).
+
+A JSON schema can be given instead: Ollama's `"format": {...schema...}` or OpenAI's `{"type": "json_schema", "json_schema": {"schema": {...}}}`. The reply is still guaranteed to be valid JSON. The schema itself goes into the system prompt as an instruction: the model is asked to follow it, but the keys and types aren't enforced.
+
+```python
+r = client.chat.completions.create(model="qwen2.5-coder:7b", response_format={"type": "json_object"},
+        messages=[{"role": "user", "content": "Three fruits and their colors, as JSON."}])
+data = json.loads(r.choices[0].message.content)
+```
+
+### Tools (function calling)
+
+Pass `tools` to `/api/chat` or `/v1/chat/completions` in either API's format. Calls come back the way each API returns them: `message.tool_calls` with `arguments` as an object (Ollama), or `choices[0].message.tool_calls` with ids, arguments as a JSON string, and `finish_reason: "tool_calls"` (OpenAI). Streamed replies carry the calls in a chunk of their own, and the call text is never streamed as content. Send the results back as `role: "tool"` messages.
+
+```python
+tools = [{"type": "function", "function": {"name": "get_weather", "description": "Current weather for a city",
+          "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+msgs = [{"role": "user", "content": "What's the weather in Paris?"}]
+r = client.chat.completions.create(model="qwen2.5-coder:7b", messages=msgs, tools=tools)
+call = r.choices[0].message.tool_calls[0]                  # get_weather, {"city": "Paris"}
+msgs += [r.choices[0].message, {"role": "tool", "tool_call_id": call.id, "content": '{"temp_c": 18}'}]
+print(client.chat.completions.create(model="qwen2.5-coder:7b", messages=msgs, tools=tools).choices[0].message.content)
+```
+
+- **Prompt format.** Tools are described in the system prompt in Qwen 2.5's wording, with `<tool_call>` tags. Hermes-style models are trained on the same format, and others follow it when told to. `"tool_choice": "none"` leaves the tools out.
+- **Checking the call.** A call written in `<tool_call>` tags is JSON-checked as it is generated, like format json.
+- **Other shapes.** Some models write a bare JSON object instead, or wrap it in a code fence or a tag of their own, as Qwen 2.5 Coder does. Strata reads any JSON object that names one of the given tools as a call.
+
 Notes:
 
 - The server listens on 127.0.0.1 only, so other machines can't reach it.
 - Browser pages from other sites are refused unless allowed with `--origins https://example.com,...`. Local pages and non-browser clients are always allowed.
 - It runs one model and one request at a time; other requests wait their turn.
-- Not supported yet: embeddings, images, `format` (JSON mode), and tools. Pulling and deleting models stays with Ollama. The context length comes from `-c`, not from a request's `num_ctx`.
+- Not supported yet: embeddings, images, and enforcing a JSON schema's keys and types (schemas are passed to the model as instructions). Pulling and deleting models stays with Ollama. The context length comes from `-c`, not from a request's `num_ctx`.
 
 ## Performance
 
@@ -193,6 +223,7 @@ Tests:
 cd tests/native
 clang -O2 -w test_kernels.c -o test_kernels && ./test_kernels    # CPU kernels vs scalar reference
 clang -O2 -w test_gpu.c -o test_gpu && ./test_gpu                # every GPU op vs the CPU
+clang -O2 -w test_json.c -o test_json && ./test_json             # the JSON checker behind format json and tool calls
 clang -O2 -w bench_gpu.c -o bench_gpu && ./bench_gpu [attn|mm]   # mat-vec bandwidth / attention / int8 vs float matmul
 clang -O2 -w bench_kernels.c -o bench_kernels && ./bench_kernels [threads] [x]   # CPU matmuls; x: Q4_K vs repacked
 cd .. && NexaC gen_test.nxa -o gen_test                         # end-to-end, greedy

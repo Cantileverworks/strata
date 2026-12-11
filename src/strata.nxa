@@ -675,6 +675,8 @@ struct Server {
     e: Engine;
     origins: []string;
     requests: int;
+    jc: long;            // JSON checker for constrained sampling (built on first use)
+    jc_path: string;     // the model it was built for
 }
 
 // Sampling and stopping for one request.
@@ -688,6 +690,10 @@ struct Gen {
     seed: long;
     n_predict: int;
     stops: []string;
+    json: bool;           // the reply must be a JSON object (format / response_format)
+    schema: string;       // a JSON schema the reply should follow (asked for in the prompt)
+    tools: bool;          // tools were given: <tool_call> blocks are JSON-checked and parsed
+    tool_names: []string;
 }
 
 struct Outcome {
@@ -699,6 +705,7 @@ struct Outcome {
     gen_n: int;
     gen_ms: float;
     error: string;
+    emitted: int;       // bytes of text already streamed
 }
 
 fn gen_defaults(o: *Opts): Gen {
@@ -759,15 +766,78 @@ fn content_text(c: Json): string {
     return s;
 }
 
+// JSON written the way Python's json.dumps writes it (", " and ": "), which is how
+// chat templates write tool definitions and calls.
+fn py_json(v: Json): string {
+    if (v.is_object()) {
+        let s = "{";
+        let first = true;
+        for (k in v.keys()) {
+            if (!first) { s += ", "; }
+            first = false;
+            s += json.stringify(json.string(k)) + ": " + py_json(v.get(k));
+        }
+        return s + "}";
+    }
+    if (v.is_array()) {
+        let s = "[";
+        for (i, v.len()) {
+            if (i > 0) { s += ", "; }
+            s += py_json(v.get(i));
+        }
+        return s + "]";
+    }
+    return json.stringify(v);
+}
+
+// A tool's function object (OpenAI and Ollama wrap it in {"type": "function", ...}).
+fn tool_fn(t: Json): Json {
+    if (t.is_object() && t.get("function").is_object()) { return t.get("function"); }
+    return t;
+}
+
+// The tools section of the system prompt, in Qwen 2.5's words (Hermes-style
+// <tool_call> tags, which other models follow too when told to).
+fn tools_prompt(tools: Json): string {
+    let s = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n";
+    s += "You are provided with function signatures within <tools></tools> XML tags:\n<tools>";
+    for (i, tools.len()) {
+        let f = tool_fn(tools.get(i));
+        s += "\n{\"type\": \"function\", \"function\": {\"name\": " + json.stringify(json.string(f.get("name").as_string()));
+        if (f.has("description")) { s += ", \"description\": " + py_json(f.get("description")); }
+        if (f.has("parameters")) { s += ", \"parameters\": " + py_json(f.get("parameters")); }
+        s += "}}";
+    }
+    s += "\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n";
+    s += "<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>";
+    return s;
+}
+
+// A call an assistant made earlier, as the model writes it.
+fn call_text(tc: Json): string {
+    let f = tool_fn(tc);
+    let args = f.get("arguments");
+    let a = "{}";
+    if (args.is_string()) {
+        // OpenAI sends arguments as a JSON string
+        let p: Json = json.parse(args.as_string());
+        if (p.ok() && p.is_object()) { a = py_json(p); } else { a = args.as_string(); }
+    } else if (args.is_object()) {
+        a = py_json(args);
+    }
+    return "<tool_call>\n{\"name\": " + json.stringify(json.string(f.get("name").as_string())) + ", \"arguments\": " + a + "}\n</tool_call>";
+}
+
 // A chat (messages with roles) in the model's format, ending where the assistant
 // speaks next. Consecutive user messages are joined; a final assistant message is
-// continued rather than closed.
-fn render_chat(tp: *Template, msgs: Json): Result[string] {
+// continued rather than closed. `extra` (tools, a JSON schema) ends the system prompt.
+fn render_chat(tp: *Template, msgs: Json, extra: string): Result[string] {
     if (!msgs.is_array() || msgs.len() == 0) { return err("messages must be a non-empty array"); }
     let system = "";
     let text = "";
     let first = true;
     let user = "";
+    let last_role = "";
     let pending_end = false;
     for (i, msgs.len()) {
         let m = msgs.get(i);
@@ -780,28 +850,86 @@ fn render_chat(tp: *Template, msgs: Json): Result[string] {
             if (system != "") { system += "\n\n"; }
             system += c;
         } else if (role == "user" || role == "tool") {
-            if (user != "") { user += "\n\n"; }
-            user += c;
+            if (role == "tool") {
+                if (user != "") { if (last_role == "tool") { user += "\n"; } else { user += "\n\n"; } }
+                user += "<tool_response>\n" + c + "\n</tool_response>";
+            } else {
+                if (user != "") { user += "\n\n"; }
+                user += c;
+            }
         } else if (role == "assistant") {
             if (user != "") {
                 if (pending_end) { text += chat.end_turn(tp); }
-                text += chat.user_turn(tp, system, user, first);
+                let sys = system;
+                if (first && extra != "") {
+                    if (sys == "") { sys = tp.default_system; }
+                    if (sys != "") { sys += "\n\n"; }
+                    sys += extra;
+                }
+                text += chat.user_turn(tp, sys, user, first);
                 first = false;
                 user = "";
             }
             text += c;
+            let calls = m.get("tool_calls");
+            if (calls.is_array()) {
+                for (k, calls.len()) {
+                    if (c != "" || k > 0) { text += "\n"; }
+                    text += call_text(calls.get(k));
+                }
+            }
             pending_end = true;
         } else {
             return err("unknown message role '" + role + "'");
         }
+        last_role = role;
     }
     if (user != "") {
         if (pending_end) { text += chat.end_turn(tp); }
-        text += chat.user_turn(tp, system, user, first);
+        let sys = system;
+        if (first && extra != "") {
+            if (sys == "") { sys = tp.default_system; }
+            if (sys != "") { sys += "\n\n"; }
+            sys += extra;
+        }
+        text += chat.user_turn(tp, sys, user, first);
     } else if (first) {
         return err("there is no user message");
     }
     return ok(text);
+}
+
+// format (Ollama: "json" or a schema object) and response_format (OpenAI:
+// {"type": "json_object"} or {"type": "json_schema", "json_schema": {"schema": ...}}).
+fn read_format(g: *Gen, j: Json, openai: bool): Result[void] {
+    if (openai) {
+        let rf = j.get("response_format");
+        if (!rf.is_object()) { return ok(); }
+        let t = rf.get("type").as_string();
+        if (t == "json_object") { g.json = true; }
+        else if (t == "json_schema") {
+            g.json = true;
+            let sc = rf.get("json_schema").get("schema");
+            if (sc.is_object()) { g.schema = py_json(sc); }
+        } else if (t != "text" && t != "") {
+            return err("unknown response_format type '" + t + "'");
+        }
+        return ok();
+    }
+    let f = j.get("format");
+    if (f.is_string()) {
+        if (f.as_string() == "json") { g.json = true; }
+        else if (f.as_string() != "") { return err("unknown format '" + f.as_string() + "' (use \"json\" or a JSON schema)"); }
+    } else if (f.is_object()) {
+        g.json = true;
+        g.schema = py_json(f);
+    }
+    return ok();
+}
+
+fn schema_prompt(g: *Gen): string {
+    if (g.schema == "") { return ""; }
+    return "Respond with a JSON object that follows this JSON schema:\n" + g.schema;
 }
 
 fn unload(srv: *Server) {
@@ -885,6 +1013,22 @@ fn chunk_for(kind: int, name: string, id: string, piece: string, first: bool): s
     return "data: " + json.stringify(j) + "\n\n";
 }
 
+// The JSON checker for the loaded model: every token's bytes, built once per model.
+fn ensure_jc(srv: *Server) {
+    let e = &srv.e;
+    if (srv.jc != 0 && srv.jc_path == e.ref.path) { return; }
+    if (srv.jc != 0) { st_json_free(srv.jc); }
+    srv.jc = st_json_new(e.m.vocab);
+    srv.jc_path = e.ref.path;
+    let n = tokenizer.n_vocab(&e.tk);
+    if (n > e.m.vocab) { n = e.m.vocab; }
+    for (id, n) {
+        if (e.tk.types[id] == 3) { continue; }   // control tokens never appear in JSON
+        let b = tokenizer.token_bytes(&e.tk, id);
+        if (len(b) > 0) { st_json_set_token(srv.jc, id, b, len(b)); }
+    }
+}
+
 // Runs the prompt text and samples a reply. With a stream, pieces go out as they
 // are made (held back only while they could be the start of a stop string).
 fn complete(srv: *Server, text: string, g: *Gen, kind: int, name: string, id: string, st: *Stream, streaming: bool): Outcome {
@@ -928,6 +1072,15 @@ fn complete(srv: *Server, text: string, g: *Gen, kind: int, name: string, id: st
     if (n_max < 0 || n_max > max_ctx) { n_max = max_ctx; }
     let hold = 0;
     for (sp in g.stops) { if (len(sp) - 1 > hold) { hold = len(sp) - 1; } }
+    // JSON: with format json the whole reply is checked; with tools, each
+    // <tool_call> body is (text before the first call is the reply's content)
+    let tag = "<tool_call>";
+    let jc_on = false;
+    let call_at = -1;      // where the first call starts: nothing from there is streamed as text
+    let scan = 0;          // where to look for the next call
+    if (g.json || g.tools) { ensure_jc(srv); }
+    if (g.json && !g.tools) { st_json_reset(srv.jc, 0); jc_on = true; }
+    if (g.tools && len(tag) - 1 > hold) { hold = len(tag) - 1; }
     let d = tokenizer.Detok {};
     let all = "";
     let emitted = 0;
@@ -936,10 +1089,31 @@ fn complete(srv: *Server, text: string, g: *Gen, kind: int, name: string, id: st
     let n = 0;
     out.reason = "length";
     while (n < n_max) {
+        if (jc_on && st_json_mask(srv.jc, e.m.logits, e.m.vocab) == 0) { out.reason = "stop"; break; }
         let id2 = sampler.sample(&s, e.m.logits, e.m.vocab, &e.kv.tokens);
         if (tokenizer.is_stop(&e.tk, id2)) { out.reason = "stop"; break; }
         all += tokenizer.detok_push(&e.tk, &d, id2);
         n++;
+        let json_end = false;
+        if (jc_on) {
+            let b = tokenizer.token_bytes(&e.tk, id2);
+            st_json_feed(srv.jc, b, len(b));
+            if (st_json_done(srv.jc)) {
+                jc_on = false;
+                if (!g.tools) { json_end = true; }
+                scan = len(all);
+            }
+        } else if (g.tools) {
+            let at = all.index_of(tag, scan);
+            if (at >= 0) {
+                if (call_at < 0) { call_at = at; }
+                // check what follows the tag (in the same token, if any) and the rest
+                st_json_reset(srv.jc, 1);   // Qwen writes "<tool_call>\n{...}" 
+                let after = all.substring(at + len(tag), -1);
+                if (st_json_feed(srv.jc, after, len(after)) != 0) { jc_on = st_json_done(srv.jc) == 0; }
+                scan = len(all);
+            }
+        }
         // a stop string ends the reply where it begins
         let cut = -1;
         for (sp in g.stops) {
@@ -954,7 +1128,15 @@ fn complete(srv: *Server, text: string, g: *Gen, kind: int, name: string, id: st
             out.reason = "stop";
             break;
         }
+        if (json_end) { out.reason = "stop"; break; }
         let safe = len(all) - hold;
+        if (call_at >= 0 && safe > call_at) { safe = call_at; }
+        // a reply that opens like a call written some other way ({, [, <, ```) is
+        // held back whole: the handler sends what is left once the calls are read
+        if (g.tools && emitted == 0) {
+            let lead = all.trim();
+            if (lead == "" || lead[0] == '{' || lead[0] == '[' || lead[0] == '<' || lead[0] == '`') { safe = 0; }
+        }
         if (streaming && safe > emitted) {
             if (!api.send(st, chunk_for(kind, name, id, all.substring(emitted, safe - emitted), first))) {
                 out.reason = "disconnected";
@@ -966,19 +1148,150 @@ fn complete(srv: *Server, text: string, g: *Gen, kind: int, name: string, id: st
         let one = [id2];
         if (!model.eval(&e.m, &e.kv, one, false)) { out.reason = "length"; break; }
     }
-    if (streaming && out.reason != "disconnected" && len(all) > emitted) {
+    // with tools the handler sends the rest, once the calls are taken out
+    if (streaming && !g.tools && out.reason != "disconnected" && len(all) > emitted) {
         api.send(st, chunk_for(kind, name, id, all.substring(emitted, -1), first));
     }
+    out.emitted = emitted;
     out.gen_ms = st_now_ms() - t1;
     out.gen_n = n;
     out.text = all;
     return out;
 }
 
+// The reply split into its text and its tool calls: {"content": ..., "calls":
+// [{"function": {"name": ..., "arguments": {...}}}]} (Ollama's shape for calls).
+
+fn add_call(calls: *Json, body: string, names: *[]string) {
+    let j: Json = json.parse(body);
+    if (!j.ok() || !j.is_object()) { return; }
+    let fname = j.get("name").as_string();
+    if (fname == "") { return; }
+    let args = j.get("arguments");
+    if (!args.is_object() && j.get("parameters").is_object()) { args = j.get("parameters"); }
+    if (args.is_string()) {
+        let p: Json = json.parse(args.as_string());
+        if (p.ok()) { args = p; }
+    }
+    if (!args.is_object()) { args = json.object(); }
+    let f = json.object();
+    f.set("name", json.string(fname));
+    f.set("arguments", args);
+    let c = json.object();
+    c.set("function", f);
+    calls.push(c);
+}
+
+fn split_reply(text: string, g: *Gen): Json {
+    let content = text;
+    let calls = json.array();
+    if (g.tools) { content = find_calls(text, g, &calls); }
+    let r = json.object();
+    r.set("content", json.string(content));
+    r.set("calls", calls);
+    return r;
+}
+
+fn rtrim(s: string): string {
+    let n = len(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == '\t')) { n--; }
+    return s.substring(0, n);
+}
+
+// The end (exclusive) of the JSON object starting at `at` ('{'), or -1.
+fn object_end(s: string, at: int): int {
+    let depth = 0;
+    let in_str = false;
+    let esc = false;
+    let i = at;
+    while (i < len(s)) {
+        let c = s[i];
+        if (in_str) {
+            if (esc) { esc = false; }
+            else if (c == '\\') { esc = true; }
+            else if (c == '"') { in_str = false; }
+        } else if (c == '"') { in_str = true; }
+        else if (c == '{') { depth++; }
+        else if (c == '}') {
+            depth--;
+            if (depth == 0) { return i + 1; }
+        }
+        i++;
+    }
+    return -1;
+}
+
+// The text before the calls; the calls go into `calls`. Calls are read from
+// <tool_call> blocks, or else from any JSON object that names one of the tools
+// (models write them bare, in code fences or in tags of their own).
+fn find_calls(text: string, g: *Gen, calls: *Json): string {
+    let tag = "<tool_call>";
+    let at = text.index_of(tag, 0);
+    if (at >= 0) {
+        let content = rtrim(text.substring(0, at));
+        while (at >= 0) {
+            let from = at + len(tag);
+            let end = text.index_of("</tool_call>", from);
+            if (end < 0) { add_call(calls, text.substring(from, -1).trim(), &g.tool_names); break; }
+            add_call(calls, text.substring(from, end - from).trim(), &g.tool_names);
+            at = text.index_of(tag, end);
+        }
+        return content;
+    }
+    let first = -1;
+    let p = text.index_of("{", 0);
+    while (p >= 0) {
+        let e = object_end(text, p);
+        if (e < 0) { break; }
+        let j: Json = json.parse(text.substring(p, e - p));
+        if (j.ok() && j.is_object() && g.tool_names.contains(j.get("name").as_string())) {
+            let before = calls.len();
+            add_call(calls, text.substring(p, e - p), &g.tool_names);
+            if (calls.len() > before && first < 0) { first = p; }
+            p = text.index_of("{", e);
+        } else {
+            p = text.index_of("{", p + 1);
+        }
+    }
+    if (first < 0) { return text; }
+    // what precedes the first call, without the fence or tag that opened it
+    let content = rtrim(text.substring(0, first));
+    if (content.ends_with("[")) { content = rtrim(content.substring(0, len(content) - 1)); }
+    if (content.ends_with(">")) {
+        let lt = -1;
+        let k = len(content) - 1;
+        while (k >= 0 && lt < 0) { if (content[k] == '<') { lt = k; } k--; }
+        if (lt >= 0) { content = rtrim(content.substring(0, lt)); }
+    }
+    // a code fence opener: ``` and a language name
+    let k = len(content);
+    while (k > 0 && ((content[k - 1] >= 'a' && content[k - 1] <= 'z') || (content[k - 1] >= 'A' && content[k - 1] <= 'Z'))) { k--; }
+    if (k >= 3 && content.substring(k - 3, 3) == "```") { content = rtrim(content.substring(0, k - 3)); }
+    return content;
+}
+
+// OpenAI's shape: ids, and arguments as a JSON string. `stream` adds the index.
+fn oai_calls(calls: Json, stream: bool): Json {
+    let arr = json.array();
+    for (i, calls.len()) {
+        let f = calls.get(i).get("function");
+        let fo = json.object();
+        fo.set("name", f.get("name"));
+        fo.set("arguments", json.string(json.stringify(f.get("arguments"))));
+        let c = json.object();
+        if (stream) { c.set("index", json.int(i)); }
+        c.set("id", json.string(f"call_{st_next_id()}"));
+        c.set("type", json.string("function"));
+        c.set("function", fo);
+        arr.push(c);
+    }
+    return arr;
+}
+
 fn ns(ms: float): Json { return json.of((long)(ms * 1000000.0)); }
 
 // The closing object of an Ollama reply (with the whole text when not streamed).
-fn ollama_final(kind: int, name: string, oc: *Outcome, text: string, total_ms: float, load_ms: float): Json {
+fn ollama_final(kind: int, name: string, oc: *Outcome, text: string, calls: Json, total_ms: float, load_ms: float): Json {
     let j = json.object();
     j.set("model", json.string(name));
     j.set("created_at", json.string(api.now_iso()));
@@ -988,6 +1301,7 @@ fn ollama_final(kind: int, name: string, oc: *Outcome, text: string, total_ms: f
         let msg = json.object();
         msg.set("role", json.string("assistant"));
         msg.set("content", json.string(text));
+        if (calls.len() > 0) { msg.set("tool_calls", calls); }
         j.set("message", msg);
     }
     j.set("done", json.bool(true));
@@ -1032,6 +1346,21 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
 
     let g = gen_defaults(srv.o);
     if (openai) { gen_openai(&g, j); } else { gen_ollama(&g, j.get("options")); }
+    let fr = read_format(&g, j, openai);
+    if (!fr.ok()) { return api.reply_error(req, 400, fr.error()); }
+    let tools = j.get("tools");
+    if (kind == K_CHAT || kind == K_OAI_CHAT) {
+        if (tools.is_array() && tools.len() > 0) {
+            g.tools = true;
+            for (i, tools.len()) {
+                let tn = tool_fn(tools.get(i)).get("name").as_string();
+                if (tn == "") { return api.reply_error(req, 400, "every tool needs a function name"); }
+                g.tool_names.push(tn);
+            }
+        }
+        // "none" leaves the tools out of the prompt
+        if (j.get("tool_choice").is_string() && j.get("tool_choice").as_string() == "none") { g.tools = false; }
+    }
 
     // the prompt text
     let text = "";
@@ -1049,12 +1378,26 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
         }
         let raw = j.has("raw") && j.get("raw").as_bool();
         if (raw || kind == K_OAI_TEXT) { text = prompt; }
-        else { text = chat.user_turn(&e.tp, j.get("system").as_string(), prompt, true); }
+        else {
+            let sys = j.get("system").as_string();
+            let sp = schema_prompt(&g);
+            if (sp != "") {
+                if (sys == "") { sys = e.tp.default_system; }
+                if (sys != "") { sys += "\n\n"; }
+                sys += sp;
+            }
+            text = chat.user_turn(&e.tp, sys, prompt, true);
+        }
         if (j.has("suffix") && j.get("suffix").as_string() != "") {
             return api.reply_error(req, 400, "suffix (fill-in-the-middle) is not supported");
         }
     } else {
-        let r = render_chat(&e.tp, j.get("messages"));
+        let extra = schema_prompt(&g);
+        if (g.tools) {
+            if (extra != "") { extra = "\n\n" + extra; }
+            extra = tools_prompt(tools) + extra;
+        }
+        let r = render_chat(&e.tp, j.get("messages"), extra);
         if (!r.ok()) { return api.reply_error(req, 400, r.error()); }
         text = r.value();
     }
@@ -1080,18 +1423,56 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
     }
     let finish = oc.reason;
     if (finish == "disconnected") { finish = "stop"; }
+    let rp = split_reply(oc.text, &g);
+    let rp_calls = rp.get("calls");
+    let rp_content = rp.get("content").as_string();
+    let has_calls = rp_calls.len() > 0;
+    if (streaming && g.tools && oc.reason != "disconnected" && len(rp_content) > oc.emitted) {
+        api.send(&st, chunk_for(kind, name, id, rp_content.substring(oc.emitted, -1), oc.emitted == 0));
+    }
 
     if (!openai) {
         if (streaming) {
-            api.send(&st, json.stringify(ollama_final(kind, name, &oc, "", total_ms, load_ms)) + "\n");
+            if (has_calls && oc.reason != "disconnected") {
+                // Ollama sends the calls in a chunk of their own
+                let cj = json.object();
+                cj.set("model", json.string(name));
+                cj.set("created_at", json.string(api.now_iso()));
+                let msg = json.object();
+                msg.set("role", json.string("assistant"));
+                msg.set("content", json.string(""));
+                msg.set("tool_calls", rp_calls);
+                cj.set("message", msg);
+                cj.set("done", json.bool(false));
+                api.send(&st, json.stringify(cj) + "\n");
+            }
+            api.send(&st, json.stringify(ollama_final(kind, name, &oc, "", json.array(), total_ms, load_ms)) + "\n");
             api.end_stream(&st);
             return 200;
         }
-        return api.reply_json(req, 200, ollama_final(kind, name, &oc, oc.text, total_ms, load_ms));
+        return api.reply_json(req, 200, ollama_final(kind, name, &oc, rp_content, rp_calls, total_ms, load_ms));
     }
+    if (has_calls) { finish = "tool_calls"; }
 
     // OpenAI
     if (streaming) {
+        if (has_calls && oc.reason != "disconnected") {
+            let d = json.object();
+            d.set("tool_calls", oai_calls(rp_calls, true));
+            let cc = json.object();
+            cc.set("index", json.int(0));
+            cc.set("delta", d);
+            cc.set("finish_reason", json.null());
+            let tj = json.object();
+            tj.set("id", json.string(id));
+            tj.set("object", json.string("chat.completion.chunk"));
+            tj.set("created", json.of(time.unix()));
+            tj.set("model", json.string(name));
+            let ta = json.array();
+            ta.push(cc);
+            tj.set("choices", ta);
+            api.send(&st, "data: " + json.stringify(tj) + "\n\n");
+        }
         let c = json.object();
         c.set("index", json.int(0));
         if (kind == K_OAI_CHAT) { c.set("delta", json.object()); } else { c.set("text", json.string("")); }
@@ -1116,7 +1497,9 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
     if (kind == K_OAI_CHAT) {
         let msg = json.object();
         msg.set("role", json.string("assistant"));
-        msg.set("content", json.string(oc.text));
+        if (has_calls && rp_content == "") { msg.set("content", json.null()); }
+        else { msg.set("content", json.string(rp_content)); }
+        if (has_calls) { msg.set("tool_calls", oai_calls(rp_calls, false)); }
         c.set("message", msg);
     } else {
         c.set("text", json.string(oc.text));

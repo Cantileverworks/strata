@@ -2003,6 +2003,185 @@ int st_env_int(const char* name, int fallback) {
     return atoi(v);
 }
 
+/* ---- JSON-constrained sampling ----------------------------------------------
+ * A byte-level JSON checker. Before each sampled token, every vocabulary token
+ * whose bytes would make the text so far invalid JSON gets a -1e30 logit, so the
+ * model can only write valid JSON. The value must be an object, with nothing
+ * before it; whitespace runs outside strings hold one line break at most and
+ * indentation that fits the depth, so a model cannot pad with blank space. */
+enum { JS_VALUE, JS_ARR_FIRST, JS_OBJ_FIRST, JS_OBJ_KEY, JS_COLON, JS_AFTER,
+       JS_STR, JS_STR_ESC, JS_STR_U, JS_NUM, JS_LIT, JS_DONE };
+#define JS_DEPTH 64
+#define JS_MAX_WS 48
+typedef struct {
+    uint8_t mode, key, depth, num, lit, lit_i, u_n, ws, nl, lead;
+    uint8_t stack[JS_DEPTH];   /* 'o' object, 'a' array */
+} js_state;
+typedef struct {
+    js_state st;
+    int n_vocab;
+    char** tok;     /* bytes of each token; NULL: never allowed */
+    int* tok_n;
+} js_ctx;
+static const char* js_lits[3] = { "true", "false", "null" };
+
+static int js_close(js_state* s) {
+    s->depth--;
+    s->mode = s->depth == 0 ? JS_DONE : JS_AFTER;
+    return 1;
+}
+static int js_is_ws(int c) { return c == ' ' || c == '\n' || c == '\t' || c == '\r'; }
+static int js_hex(int c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+
+static int js_value_start(js_state* s, int c) {
+    if (s->depth == 0 && c != '{') return 0;   /* the value is an object */
+    if (c == '{' || c == '[') {
+        if (s->depth >= JS_DEPTH) return 0;
+        s->stack[s->depth++] = c == '{' ? 'o' : 'a';
+        s->mode = c == '{' ? JS_OBJ_FIRST : JS_ARR_FIRST;
+        return 1;
+    }
+    if (c == '"') { s->mode = JS_STR; s->key = 0; return 1; }
+    if (c == '-') { s->mode = JS_NUM; s->num = 1; return 1; }
+    if (c == '0') { s->mode = JS_NUM; s->num = 2; return 1; }
+    if (c >= '1' && c <= '9') { s->mode = JS_NUM; s->num = 3; return 1; }
+    for (int i = 0; i < 3; i++) {
+        if (c == js_lits[i][0]) { s->mode = JS_LIT; s->lit = (uint8_t)i; s->lit_i = 1; return 1; }
+    }
+    return 0;
+}
+
+/* One byte; 0 if it makes the text invalid. */
+static int js_step(js_state* s, int c) {
+    if (s->mode < JS_STR) {
+        if (js_is_ws(c)) {
+            /* the object starts at once; then one line break per run (no blank
+               lines) and indentation that fits the nesting */
+            if (s->depth == 0 && !s->lead) return 0;
+            if (c == '\n' && ++s->nl > 1) return 0;
+            return ++s->ws <= 2 + 4 * s->depth && s->ws <= JS_MAX_WS;
+        }
+        s->ws = 0;
+        s->nl = 0;
+    }
+    switch (s->mode) {
+    case JS_VALUE: return js_value_start(s, c);
+    case JS_ARR_FIRST: if (c == ']') return js_close(s); return js_value_start(s, c);
+    case JS_OBJ_FIRST: if (c == '}') return js_close(s);
+                       if (c == '"') { s->mode = JS_STR; s->key = 1; return 1; } return 0;
+    case JS_OBJ_KEY: if (c == '"') { s->mode = JS_STR; s->key = 1; return 1; } return 0;
+    case JS_COLON: if (c == ':') { s->mode = JS_VALUE; return 1; } return 0;
+    case JS_AFTER: {
+        char top = (char)s->stack[s->depth - 1];
+        if (c == ',') { s->mode = top == 'o' ? JS_OBJ_KEY : JS_VALUE; return 1; }
+        if ((c == '}' && top == 'o') || (c == ']' && top == 'a')) return js_close(s);
+        return 0;
+    }
+    case JS_STR:
+        if (c == '"') { s->mode = s->key ? JS_COLON : JS_AFTER; return 1; }
+        if (c == '\\') { s->mode = JS_STR_ESC; return 1; }
+        return c >= 0x20;
+    case JS_STR_ESC:
+        if (c == 'u') { s->mode = JS_STR_U; s->u_n = 0; return 1; }
+        if (c && strchr("\"\\/bfnrt", c)) { s->mode = JS_STR; return 1; }
+        return 0;
+    case JS_STR_U:
+        if (!js_hex(c)) return 0;
+        if (++s->u_n == 4) s->mode = JS_STR;
+        return 1;
+    case JS_NUM: {
+        /* 1 '-', 2 '0', 3 digits, 4 '.', 5 fraction, 6 'e', 7 exponent sign, 8 exponent */
+        int d = c >= '0' && c <= '9';
+        switch (s->num) {
+        case 1: if (c == '0') { s->num = 2; return 1; } if (d) { s->num = 3; return 1; } return 0;
+        case 2: case 3:
+            if (d && s->num == 3) return 1;
+            if (c == '.') { s->num = 4; return 1; }
+            if (c == 'e' || c == 'E') { s->num = 6; return 1; }
+            break;
+        case 4: if (d) { s->num = 5; return 1; } return 0;
+        case 5: if (d) return 1; if (c == 'e' || c == 'E') { s->num = 6; return 1; } break;
+        case 6: if (c == '+' || c == '-') { s->num = 7; return 1; } if (d) { s->num = 8; return 1; } return 0;
+        case 7: if (d) { s->num = 8; return 1; } return 0;
+        case 8: if (d) return 1; break;
+        }
+        /* the number has ended; this byte follows it */
+        s->mode = JS_AFTER;
+        return js_step(s, c);
+    }
+    case JS_LIT: {
+        const char* w = js_lits[s->lit];
+        if (c != w[s->lit_i]) return 0;
+        if (w[++s->lit_i] == 0) s->mode = JS_AFTER;
+        return 1;
+    }
+    default: return 0;   /* JS_DONE: nothing may follow */
+    }
+}
+
+int64_t st_json_new(int n_vocab) {
+    js_ctx* c = (js_ctx*)calloc(1, sizeof(js_ctx));
+    c->n_vocab = n_vocab;
+    c->tok = (char**)calloc((size_t)n_vocab, sizeof(char*));
+    c->tok_n = (int*)calloc((size_t)n_vocab, sizeof(int));
+    return (int64_t)(intptr_t)c;
+}
+void st_json_set_token(int64_t h, int id, const char* s, int n) {
+    js_ctx* c = (js_ctx*)(intptr_t)h;
+    if (id < 0 || id >= c->n_vocab || n <= 0) return;
+    free(c->tok[id]);
+    c->tok[id] = (char*)malloc((size_t)n);
+    memcpy(c->tok[id], s, (size_t)n);
+    c->tok_n[id] = n;
+}
+void st_json_free(int64_t h) {
+    js_ctx* c = (js_ctx*)(intptr_t)h;
+    if (!c) return;
+    for (int i = 0; i < c->n_vocab; i++) free(c->tok[i]);
+    free(c->tok); free(c->tok_n); free(c);
+}
+void st_json_reset(int64_t h, int lead_ws) {
+    js_ctx* c = (js_ctx*)(intptr_t)h;
+    memset(&c->st, 0, sizeof(c->st));
+    c->st.mode = JS_VALUE;
+    c->st.lead = (uint8_t)(lead_ws != 0);
+}
+int st_json_feed(int64_t h, const char* s, int n) {
+    js_ctx* c = (js_ctx*)(intptr_t)h;
+    for (int i = 0; i < n; i++) if (!js_step(&c->st, (unsigned char)s[i])) return 0;
+    return 1;
+}
+int st_json_done(int64_t h) { return ((js_ctx*)(intptr_t)h)->st.mode == JS_DONE; }
+
+typedef struct { js_ctx* c; float* logits; } js_mask_ctx;
+static void js_mask_task(void* ctx_, int64_t i0, int64_t i1, int tid) {
+    (void)tid;
+    js_mask_ctx* m = (js_mask_ctx*)ctx_;
+    js_ctx* c = m->c;
+    for (int64_t id = i0; id < i1; id++) {
+        const char* t = c->tok[id];
+        int good = t != NULL;
+        if (good) {
+            js_state s = c->st;
+            for (int k = 0; k < c->tok_n[id] && good; k++) good = js_step(&s, (unsigned char)t[k]);
+        }
+        if (!good) m->logits[id] = -1e30f;
+    }
+}
+/* Masks every token that cannot come next. Returns how many remain allowed. */
+int st_json_mask(int64_t h, float* logits, int n_vocab) {
+    js_ctx* c = (js_ctx*)(intptr_t)h;
+    if (n_vocab > c->n_vocab) {
+        for (int i = c->n_vocab; i < n_vocab; i++) logits[i] = -1e30f;
+        n_vocab = c->n_vocab;
+    }
+    js_mask_ctx m = { c, logits };
+    st_parallel(js_mask_task, &m, n_vocab, 4096);
+    int left = 0;
+    for (int i = 0; i < n_vocab; i++) left += logits[i] > -1e29f;
+    return left;
+}
+
 /* ---- the web chat page that `strata serve` returns at / ---- */
 #include "web_ui.inc"
 const char* st_web_ui(void) { return (const char*)ST_WEB_UI; }
