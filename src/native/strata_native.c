@@ -1921,3 +1921,7 @@ int st_env_int(const char* name, int fallback) {
     if (!v || !*v) return fallback;
     return atoi(v);
 }
+
+/* ---- the web chat page that `strata serve` returns at / ---- */
+#include "web_ui.inc"
+const char* st_web_ui(void) { return (const char*)ST_WEB_UI; }

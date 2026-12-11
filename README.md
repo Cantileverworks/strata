@@ -32,7 +32,7 @@ strata chat qwen2.5-coder:7b --session work      # resumable conversation
 strata bench qwen2.5-coder:7b                     # prompt and generation speed
 strata info qwen2.5-coder:7b --ctx 32768          # what it is, how it would load here
 strata list                                       # Ollama's models and your sessions
-strata serve                                      # HTTP API, see below
+strata serve                                      # web chat and HTTP API, see below
 strata sessions rm work
 ```
 
@@ -52,6 +52,22 @@ Common options:
 | `-v` | speed and memory after each answer |
 
 In `chat`, use `/stats` for context and memory per tier, `/history`, `/reset`, `/system TEXT`, `"""` to start and end multi-line input, and `/bye`.
+
+## Chat in your browser
+
+`strata serve` also serves a chat page. Start the server and open **http://127.0.0.1:11435/**:
+
+```
+strata serve
+```
+
+- Pick any model Ollama has downloaded. The first message loads it, and the next turns reuse the conversation's KV cache, so only the new message is computed.
+- Replies stream in and are rendered as markdown: code blocks with a copy button, lists, tables. A reasoning model's `<think>` section folds into a collapsed "Thought process".
+- Stop a reply (Esc), regenerate the last one, or edit an earlier message and resend from there.
+- Settings: system prompt, temperature, maximum reply length.
+- Chats are saved in the browser (local storage), not on disk, and nothing leaves the computer. Each reply shows its speed and how many prompt tokens were actually computed.
+
+The page is one file, [web/index.html](web/index.html), with no external scripts or fonts. It is embedded in the binary; after changing it, run `python tools/build_web.py` and rebuild. LaTeX math is shown as written, not typeset.
 
 ## Using it from other languages: the HTTP API
 
@@ -173,6 +189,7 @@ gen_test <model.gguf> <prompt|@file> <n> [batch] [top]           # STRATA_NGL, S
 |---|---|
 | `src/strata.nxa` | the CLI: run, chat and sessions, bench, info, list, serve |
 | `src/api.nxa` | HTTP helpers for `serve`: replies, chunked streaming, origin checks |
+| `web/index.html` | the browser chat that `serve` returns at `/` (embedded via `tools/build_web.py` into `src/native/web_ui.inc`) |
 | `src/model.nxa` | the transformer forward pass, CPU and GPU, GPU planning and offload |
 | `src/kvcache.nxa` | the tiered, paged KV cache: compaction, context shift, session save/load |
 | `src/tokenizer.nxa` | byte-level BPE (GPT-2, Llama 3 and Qwen 2 pre-tokenizers), streaming detokenizer |

@@ -96,6 +96,7 @@ int       st_is_repacked(int type);                   /* a type st_repack makes 
 int64_t   st_row_bytes(int type, int64_t n);          /* bytes of n values of type */
 int       st_block_size(int type);
 const char* st_type_name(int type);
+const char* st_web_ui(void);                          /* the web chat page (web/index.html), NUL-terminated */
 
 /* y[t*rows + r] = dot(W row r, x[t*cols ...]) for t < n_tok, r < rows.
  * W is rows x cols of `type`. Runs on the thread pool. */

@@ -1239,7 +1239,14 @@ fn handle(srv: *Server, req: HttpRequest): int {
     if (!api.origin_ok(req, srv.origins)) {
         return api.reply_error(req, 403, "origin not allowed (start the server with --origins to allow it)");
     }
-    if ((m == "GET" || m == "HEAD") && path == "/") { return api.reply_text(req, 200, "Strata is running"); }
+    if ((m == "GET" || m == "HEAD") && path == "/") {
+        // browsers get the chat page; programs checking the server get Ollama's plain answer
+        if (m == "GET" && api.header(req, "Accept").index_of("text/html") >= 0) {
+            let page: string = st_web_ui();
+            return api.reply_page(req, page);
+        }
+        return api.reply_text(req, 200, "Strata is running");
+    }
     if (m == "GET" && path == "/api/version") {
         let j = json.object();
         j.set("version", json.string(VERSION));
@@ -1286,6 +1293,7 @@ fn cmd_serve(o: *Opts): Result[void] {
     }
     let hs = lr.value();
     io.eprintln(term.bold(f"Strata API on http://127.0.0.1:{hs.port}"));
+    io.eprintln(f"  Chat in your browser: http://127.0.0.1:{hs.port}/");
     io.eprintln(term.dim("  Ollama: /api/generate /api/chat /api/tags /api/show /api/ps /api/version"));
     io.eprintln(term.dim("  OpenAI: /v1/chat/completions /v1/completions /v1/models"));
     if (!srv.loaded) { io.eprintln(term.dim("  no model loaded yet; the first request loads the one it names")); }

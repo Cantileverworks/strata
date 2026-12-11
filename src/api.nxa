@@ -89,6 +89,19 @@ fn reply_text(req: HttpRequest, status: int, text: string): int {
     return status;
 }
 
+// A page of this server's own. The policy lets it run its inline script and talk
+// only to this server, and keeps other sites from framing it.
+fn reply_page(req: HttpRequest, html: string): int {
+    let hs: []string;
+    hs.push("Content-Type: text/html; charset=utf-8");
+    hs.push("Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+    hs.push("X-Content-Type-Options: nosniff");
+    hs.push("Referrer-Policy: no-referrer");
+    hs.push("Cache-Control: no-cache");
+    http.reply(req, 200, html, hs);
+    return 200;
+}
+
 // The answer to a CORS preflight (OPTIONS).
 fn reply_preflight(req: HttpRequest): int {
     let hs = cors(req);
