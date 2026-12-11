@@ -230,6 +230,9 @@ const ICON_STOP = '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6
 // ---------- state ----------
 let state = loadState();
 let models = [];
+let modelsError = "";      // why the model list could not be loaded, if it could not
+let modelsLoading = true;
+let retryTimer = 0;
 let busy = null;          // {chat, msg, ctrl} while a reply streams
 let liveEl = null;        // the element showing the streaming reply
 let frame = 0;
@@ -434,11 +437,13 @@ function renderLog() {
   if (!chat || chat.messages.length === 0) {
     const e = document.createElement("div");
     e.className = "empty";
-    const ready = models.length > 0;
+    let note;
+    if (models.length > 0) note = "<p>The model runs on this computer. Nothing you type leaves it.</p>";
+    else if (modelsLoading) note = "<p>Loading the model list…</p>";
+    else if (modelsError) note = '<p class="err">Couldn\'t load the model list: ' + esc(modelsError) + "</p><p>Trying again every few seconds.</p>";
+    else note = "<p>No models found. Strata runs the models Ollama has downloaded (in <code>OLLAMA_MODELS</code>, or your user folder's <code>.ollama</code>): try <code>ollama pull qwen2.5-coder:7b</code>. Trying again every few seconds.</p>";
     e.innerHTML = '<svg viewBox="0 0 32 32" aria-hidden="true"><rect x="4" y="6" width="24" height="5" rx="2" fill="#99a3ff"/><rect x="4" y="13.5" width="24" height="5" rx="2" fill="#6672f0"/><rect x="4" y="21" width="24" height="5" rx="2" fill="#3a44b8"/></svg>' +
-      "<h1>What can I help with?</h1>" +
-      (ready ? "<p>The model runs on this computer. Nothing you type leaves it.</p>"
-             : "<p>No models found. Strata runs the models Ollama has downloaded: try <code>ollama pull qwen2.5-coder:7b</code>, then reload this page.</p>");
+      "<h1>What can I help with?</h1>" + note;
     log.appendChild(e);
     return;
   }
@@ -695,16 +700,33 @@ function stop() { if (busy) busy.ctrl.abort(); }
 function fmtSize(b) { return b >= 1 << 30 ? (b / (1 << 30)).toFixed(1) + " GB" : Math.round(b / (1 << 20)) + " MB"; }
 
 async function loadModels() {
+  clearTimeout(retryTimer);
+  let list = [], err = "";
   try {
-    const r = await fetch("/api/tags");
-    const j = await r.json();
-    models = (j.models || []).map((m) => ({ name: m.name, size: m.size, d: m.details || {} }));
-    setStatus(true, "Connected");
+    const r = await fetch("/api/tags", { cache: "no-store" });
+    const text = await r.text();
+    let j;
+    try { j = JSON.parse(text); }
+    catch (e) { throw new Error("the server's reply isn't JSON (HTTP " + r.status + "): " + text.slice(0, 160)); }
+    if (!r.ok) throw new Error((j && j.error) || "HTTP " + r.status);
+    if (!j || !Array.isArray(j.models)) throw new Error("the server's reply has no model list");
+    list = j.models.map((m) => ({ name: m.name, size: m.size, d: m.details || {} }));
   } catch (e) {
-    models = [];
-    setStatus(false, "Can't reach Strata");
+    err = e instanceof TypeError ? "can't reach Strata at " + location.host + " (" + e.message + ")" : e.message || String(e);
+    console.error("Strata: loading the model list failed:", e);
   }
+  // the model Strata has loaded can always be used, whatever the list says
+  let loaded = null;
+  try {
+    const ps = await (await fetch("/api/ps", { cache: "no-store" })).json();
+    loaded = (ps.models || [])[0] || null;
+  } catch (e) {}
+  if (loaded && !list.some((m) => m.name === loaded.name)) list.unshift({ name: loaded.name, size: loaded.size, d: loaded.details || {} });
+  models = list;
+  modelsError = err;
+  modelsLoading = false;
   const sel = $("#model");
+  const keep = sel.value;
   sel.textContent = "";
   for (const m of models) {
     const o = document.createElement("option");
@@ -712,17 +734,13 @@ async function loadModels() {
     o.textContent = m.name;
     sel.appendChild(o);
   }
+  if (keep && models.some((m) => m.name === keep)) sel.value = keep;
   sel.disabled = models.length === 0;
-  if (!state.settings.model) {
-    // first visit: start with the model Strata already has in memory, if any
-    try {
-      const ps = await (await fetch("/api/ps")).json();
-      const loaded = (ps.models || [])[0];
-      if (loaded && models.some((m) => m.name === loaded.name)) state.settings.model = loaded.name;
-    } catch (e) {}
-  }
+  // first visit: start with the model Strata already has in memory
+  if (!state.settings.model && loaded) state.settings.model = loaded.name;
   render();
   refreshStatus();
+  if (err || models.length === 0) retryTimer = setTimeout(loadModels, 5000);
 }
 
 function syncModelSelect() {
@@ -741,7 +759,8 @@ async function refreshStatus() {
     const loaded = (ps.models || [])[0];
     let t = "Strata " + v.version;
     if (loaded) t += " · " + loaded.name + (loaded.size_vram > 0 ? " on the GPU" : " on the CPU");
-    setStatus(true, t);
+    if (modelsError) t += " · the model list failed to load";
+    setStatus(!modelsError, t);
   } catch (e) {
     setStatus(false, "Can't reach Strata");
   }

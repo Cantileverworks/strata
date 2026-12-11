@@ -809,6 +809,8 @@ fn ensure_model(srv: *Server, name: string): Result[void] {
         if (srv.loaded) { return ok(); }
         return err("no model given");
     }
+    // a model loaded from a .gguf path is known by its file name, which resolve does not know
+    if (srv.loaded && name == srv.e.ref.name) { return ok(); }
     let ref = registry.resolve(name)?;
     if (srv.loaded && srv.e.ref.path == ref.path) { return ok(); }
     unload(srv);
@@ -1151,9 +1153,21 @@ fn model_details(g: *Gguf): Json {
     return d;
 }
 
-fn handle_tags(req: HttpRequest): int {
+// The models a client can ask for: Ollama's, and the loaded one when it came
+// from a .gguf path instead.
+fn known_models(srv: *Server): []ModelRef {
+    let out = registry.list();
+    if (srv.loaded) {
+        let have = false;
+        for (m in out) { if (m.path == srv.e.ref.path) { have = true; } }
+        if (!have) { out.push(srv.e.ref); }
+    }
+    return out;
+}
+
+fn handle_tags(srv: *Server, req: HttpRequest): int {
     let arr = json.array();
-    for (m in registry.list()) {
+    for (m in known_models(srv)) {
         let j = json.object();
         j.set("name", json.string(m.name));
         j.set("model", json.string(m.name));
@@ -1174,9 +1188,9 @@ fn handle_tags(req: HttpRequest): int {
     return api.reply_json(req, 200, out);
 }
 
-fn handle_openai_models(req: HttpRequest): int {
+fn handle_openai_models(srv: *Server, req: HttpRequest): int {
     let arr = json.array();
-    for (m in registry.list()) {
+    for (m in known_models(srv)) {
         let j = json.object();
         j.set("id", json.string(m.name));
         j.set("object", json.string("model"));
@@ -1264,9 +1278,9 @@ fn handle(srv: *Server, req: HttpRequest): int {
         j.set("version", json.string(VERSION));
         return api.reply_json(req, 200, j);
     }
-    if (m == "GET" && path == "/api/tags") { return handle_tags(req); }
+    if (m == "GET" && path == "/api/tags") { return handle_tags(srv, req); }
     if (m == "GET" && path == "/api/ps") { return handle_ps(srv, req); }
-    if (m == "GET" && path == "/v1/models") { return handle_openai_models(req); }
+    if (m == "GET" && path == "/v1/models") { return handle_openai_models(srv, req); }
     let gen_paths = ["/api/generate", "/api/chat", "/v1/chat/completions", "/v1/completions", "/api/show"];
     if (gen_paths.contains(path)) {
         if (m != "POST") { return api.reply_error(req, 405, "use POST"); }
