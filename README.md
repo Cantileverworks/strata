@@ -155,11 +155,11 @@ Measured on a GTX 1660 SUPER (6 GB) with an i7-7700 and 32 GB of RAM, using qwen
 | ~500-token prompt: generation | 25.7 tok/s | **35.7 tok/s** |
 | 2.9k-token prompt: prompt processing | 137.5 tok/s | **234 tok/s** |
 | 2.9k-token prompt: generation | 21.4 tok/s | **27.3 tok/s** |
-| CPU only (`num_gpu 0` / `--cpu`): prompt, generation | **18 / 5.1 tok/s** | 14.9 / 3.7 tok/s |
+| CPU only (`num_gpu 0` / `--cpu`): ~500-token prompt, generation | 18.1 / 4.52 tok/s | **21.3** / 4.52 tok/s |
 
 Ollama's ~500-token figures are for a 489-token prompt; Strata's are from `strata bench` at 512 tokens.
 
-The CPU path is still slower than Ollama's (llama.cpp's) on this machine: about 80% of its prompt speed and 75% of its generation speed. Generation on the CPU is bound by memory bandwidth. Strata reads weights at about 18 GB/s, against roughly 22 GB/s for llama.cpp on the same machine.
+On the CPU alone (4 threads, which is fastest on this 4-core i7), Strata processes prompts about 18% faster than Ollama, and the two generate at the same speed. Both read weights at about 21 GB/s, close to the RAM's limit. The CPU figures are for a 487-token prompt, measured alternately with Ollama.
 
 On correctness, Strata's greedy output matches Ollama's token for token on short prompts. On long prompts the two diverge only at near-ties between top candidates, around 0.01–0.1 apart in logits. Both paths quantize activations to 8 bits for the matrix products (per 256 values on the CPU, per 32 on the GPU), so they can differ slightly from each other too.
 
