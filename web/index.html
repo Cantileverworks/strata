@@ -496,8 +496,19 @@ function stepHtml(s) {
   return '<details class="step"><summary>' + esc(label) + "</summary><pre>" + code + esc(s.result || "") + "</pre></details>";
 }
 
+// Small models sometimes wrap a whole prose answer in ```text or ```markdown
+// (most often right after a tool result that looked like code). A reply that is
+// only such a fence, open or closed, is shown as the text it is. ```python and
+// other code stay code blocks.
+function unwrapProse(s) {
+  const m = s.match(/^\s*```(?:text|txt|plaintext|plain|markdown|md)[ \t]*\n([\s\S]*?)(?:\n?```\s*)?$/i);
+  if (!m || m[1].includes("```")) return s;
+  return m[1];
+}
+
 function assistantHtml(m) {
-  const { think, answer, thinking } = splitThink(m.content || "");
+  const { think, answer: raw, thinking } = splitThink(m.content || "");
+  const answer = unwrapProse(raw);
   let h = "";
   if (m.steps) h += m.steps.map(stepHtml).join("");
   if (think) {
