@@ -79,19 +79,34 @@ The page is one file, [web/index.html](web/index.html), with no external scripts
 
 ## Built-in tools
 
-Strata can run tools itself while a model answers. The model calls one, Strata runs it and hands back the result, and the model goes on, up to 8 times per answer. The terminal chat and the browser chat use them automatically. A web address or a shared file named in your message (`https://...`, `README.md`, `src/main.py`) is fetched or read before the model starts, because small models often answer about them from memory instead of calling the tool. This happens in the browser chat and the API.
+Strata can run tools itself while a model answers. The model calls one, Strata runs it and hands back the result, and the model goes on, up to 8 times per answer. The terminal chat and the browser chat use them automatically.
+
+The tools cover what small models get wrong on their own: arithmetic, counting letters, unit conversions, dates, and anything they would have to remember or can't know (today's weather, recent events). With them, a 7B model answers like a much larger one. On 12 such questions, asked 4 times each, qwen2.5-coder:7b got 27 of 48 right without tools and 48 of 48 with them.
+
+Two things are done before the model starts, because small models tend to get them wrong:
+
+- A web address or a shared file named in your message (`https://...`, `README.md`, `src/main.py`) is fetched or read. Otherwise they often answer about it from memory.
+- A message that is a math expression is calculated exactly as typed. Otherwise they can drop brackets when copying it.
+
+This happens in the browser chat and the API.
 
 | tool | what it does | on by default |
 |---|---|---|
 | `calculate` | exact arithmetic: `+ - * / % ^`, `n!`, sqrt, log, trig, min/max, pi, e | yes |
+| `convert_units` | length, weight, volume (cups, gallons), area, speed, time, data, energy, pressure, power, angle, temperature; mixed amounts such as `5 ft 10 in` | yes |
 | `get_time` | the local date, time, weekday and time zone | yes |
+| `date_calc` | the weekday of a date, a date plus days, weeks, months or years, the days between two dates; knows holidays such as Christmas | yes |
+| `count_text` | characters, letters, words and lines; how often a letter or word appears and where; a word spelled out letter by letter | yes |
 | `list_files`, `read_file` | list a folder and read text files, read-only, inside the shared folder | yes |
-| `fetch_url` | fetch a web page over http or https and return its text | no: `--tools all` or `--tools calc,time,files,web` |
+| `fetch_url` | fetch a web page over http or https and return its text | no: `--tools all` or `--tools ...,web` |
+| `web_search` | the top web results with links and snippets (DuckDuckGo; Bing when DuckDuckGo refuses) | with web |
+| `wikipedia` | a Wikipedia article, stored in parts like a long page | with web |
+| `weather` | current weather and a 3-day forecast for a place, in °C and °F (Open-Meteo) | with web |
 | `read_part`, `search_page` | read one part of a long page or file, or find the parts that mention some words (see below) | with files or web |
 | `run_code` | run Python or a shell script (PowerShell on Windows, sh elsewhere) and return what it prints; stopped after 30 s | no: `--tools all` or `--tools ...,code` |
 
 ```
-strata chat qwen2.5-coder:7b                          # calc, time, files in the current folder
+strata chat qwen2.5-coder:7b                          # calc, time, text, files in the current folder
 strata chat qwen2.5-coder:7b --tools all --tools-dir D:\notes
 strata serve --tools calc,time,web                    # for the browser chat and the API
 ```
@@ -131,6 +146,7 @@ A part's attention cache can't be reused at a different place in the conversatio
 What each tool may reach:
 
 - **Files.** The file tools read only inside `--tools-dir`, which is the current folder by default. Links are followed before the check, so a link can't lead outside the folder. They never write or delete anything.
+- **Web services.** `web_search`, `wikipedia` and `weather` send the search words, topic or place to DuckDuckGo or Bing, Wikipedia and Open-Meteo. None of them needs an account or a key. Nothing else from the conversation is sent.
 - **Web.** `fetch_url` refuses `localhost`, `127.x`, `10.x`, `192.168.x`, `172.16–31.x` and `169.254.x` addresses, so a model can't reach your router or local services. The check is on the address as written; redirects are followed.
 - **Code.** `run_code` can do anything you can, so it is off unless you turn it on. In the terminal chat it shows the code and asks before running it. In `serve`, turning it on is the permission. It runs in the shared folder and is killed after 30 seconds, along with anything it started.
 - **Mixing tools.** A model that can both fetch pages and read your files could be talked into sending a file's contents to a web address by a page it reads. That is why `web` is off by default. Turn on both only for folders and sites you trust.

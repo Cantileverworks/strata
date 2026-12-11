@@ -2,8 +2,10 @@
 // model can get exact arithmetic, the date, files from a folder the user shares,
 // web pages, and (when allowed) the output of code it writes.
 //
-//   calc   calculate(expression)
-//   time   get_time()
+//   calc   calculate(expression), convert_units(value, from, to)
+//   time   get_time(), date_calc(date, add, until)
+//   text   count_text(text, find)                      letters and words, spelled out
+//   web    web_search(query), wikipedia(topic), weather(place)   DuckDuckGo/Bing, Wikipedia, Open-Meteo
 //   files  list_files(path), read_file(path)           read-only, inside the shared folders
 //   web    fetch_url(url)                              http/https, the page as text
 //   files or web: read_part(page, part), search_page(page, words)   long pages, stored in parts
@@ -32,6 +34,7 @@ let const PY_RUNNER: string = "import ast, sys\np = sys.argv[1]\nsys.argv = [p]\
 struct ToolCfg {
     calc: bool;
     clock: bool;
+    text: bool;
     files: bool;
     web: bool;
     code: bool;
@@ -49,22 +52,23 @@ fn fit_context(c: *ToolCfg, ctx_tokens: int) {
     c.part_tokens = t;
 }
 
-// --tools LIST (default, all, none, or names: calc,time,files,web,code) and
+// --tools LIST (default, all, none, or names: calc,time,text,files,web,code) and
 // --tools-dir DIRS (comma-separated; the current folder by default).
 fn parse(list: string, dirs: string): Result[ToolCfg] {
     let c = ToolCfg {};
     let l = list.lower().trim();
-    if (l == "" || l == "default") { l = "calc,time,files"; }
-    if (l == "all") { l = "calc,time,files,web,code"; }
+    if (l == "" || l == "default") { l = "calc,time,text,files"; }
+    if (l == "all") { l = "calc,time,text,files,web,code"; }
     if (l != "none") {
         for (p in l.split(",")) {
             let n = p.trim();
             if (n == "calc" || n == "calculator" || n == "math") { c.calc = true; }
             else if (n == "time" || n == "clock" || n == "date") { c.clock = true; }
             else if (n == "files" || n == "file" || n == "fs") { c.files = true; }
+            else if (n == "text" || n == "count") { c.text = true; }
             else if (n == "web" || n == "fetch" || n == "http") { c.web = true; }
             else if (n == "code" || n == "run" || n == "python" || n == "shell") { c.code = true; }
-            else if (n != "") { return err("unknown tool '" + n + "' (calc, time, files, web, code; or default, all, none)"); }
+            else if (n != "") { return err("unknown tool '" + n + "' (calc, time, text, files, web, code; or default, all, none)"); }
         }
     }
     if (c.files || c.code) {
@@ -82,10 +86,11 @@ fn parse(list: string, dirs: string): Result[ToolCfg] {
 
 fn names(c: *ToolCfg): []string {
     let n: []string;
-    if (c.calc) { n.push("calculate"); }
-    if (c.clock) { n.push("get_time"); }
+    if (c.calc) { n.push("calculate"); n.push("convert_units"); }
+    if (c.clock) { n.push("get_time"); n.push("date_calc"); }
+    if (c.text) { n.push("count_text"); }
     if (c.files) { n.push("list_files"); n.push("read_file"); }
-    if (c.web) { n.push("fetch_url"); }
+    if (c.web) { n.push("fetch_url"); n.push("web_search"); n.push("wikipedia"); n.push("weather"); }
     if (c.files || c.web) { n.push("read_part"); n.push("search_page"); }
     if (c.code) { n.push("run_code"); }
     return n;
@@ -127,9 +132,19 @@ fn defs(c: *ToolCfg): Json {
         a.push(def("calculate", "Evaluate a math expression exactly. Use it for any arithmetic instead of working it out yourself. Supports + - * / % ^, parentheses, n!, sqrt, cbrt, abs, exp, ln, log10, log2, log(x, base), sin, cos, tan, asin, acos, atan, atan2 (radians), floor, ceil, round, min, max, pow, hypot, pi, e.",
             "{\"type\": \"object\", \"properties\": {\"expression\": {\"type\": \"string\", \"description\": \"for example (17.5 * 3) / sqrt(2)\"}}, \"required\": [\"expression\"]}"));
     }
+    if (c.calc) {
+        a.push(def("convert_units", "Convert an amount between units: length, weight, volume (cups, gallons, liters), area, speed, time, data (GB, MiB), energy (kcal, kWh), pressure, power, angle and temperature (c, f, k). Mixed amounts work: value 5 ft 10 in.",
+            "{\"type\": \"object\", \"properties\": {\"value\": {\"type\": \"string\", \"description\": \"a number, or an amount with units such as 5 ft 10 in\"}, \"from\": {\"type\": \"string\", \"description\": \"unit, such as mi, lb, cup, f (not needed when the value has its units)\"}, \"to\": {\"type\": \"string\", \"description\": \"unit, such as km, kg, ml, c; several separated by commas\"}}, \"required\": [\"value\", \"to\"]}"));
+    }
     if (c.clock) {
         a.push(def("get_time", "Get the current local date, time, weekday and time zone.",
             "{\"type\": \"object\", \"properties\": {}}"));
+        a.push(def("date_calc", "Work with dates: the weekday of a date, the date some days, weeks, months or years after (or before) it, and the number of days between two dates.",
+            "{\"type\": \"object\", \"properties\": {\"date\": {\"type\": \"string\", \"description\": \"2026-12-25, December 25 2026, or today\"}, \"add\": {\"type\": \"string\", \"description\": \"optional: 90 days, -2 weeks, 3 months, 1 year\"}, \"until\": {\"type\": \"string\", \"description\": \"optional: a second date, to count the days between (days until Christmas: date today, until December 25)\"}}}"));
+    }
+    if (c.text) {
+        a.push(def("count_text", "Count the characters, letters, words and lines of a text, and how many times a letter or word appears in it, with positions. Use it whenever you are asked to count letters or words: you cannot see single letters reliably.",
+            "{\"type\": \"object\", \"properties\": {\"text\": {\"type\": \"string\"}, \"find\": {\"type\": \"string\", \"description\": \"optional: a letter or word to count\"}}, \"required\": [\"text\"]}"));
     }
     if (c.files) {
         a.push(def("list_files", "List the files and folders in the folder the user has shared, or in a folder inside it.",
@@ -140,6 +155,12 @@ fn defs(c: *ToolCfg): Json {
     if (c.web) {
         a.push(def("fetch_url", "Fetch a web page (http or https) and return its text. A long page is stored whole, in parts: you get the first part and an outline, and read_part gives the others.",
             "{\"type\": \"object\", \"properties\": {\"url\": {\"type\": \"string\"}}, \"required\": [\"url\"]}"));
+        a.push(def("web_search", "Search the web (DuckDuckGo, or Bing when it does not answer) and get the top results with links and snippets. Use it for news, recent events, prices, and facts you are not sure of.",
+            "{\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}}, \"required\": [\"query\"]}"));
+        a.push(def("wikipedia", "Look up a topic on Wikipedia and get its article: people, places, history, science, definitions.",
+            "{\"type\": \"object\", \"properties\": {\"topic\": {\"type\": \"string\"}}, \"required\": [\"topic\"]}"));
+        a.push(def("weather", "Current weather and a 3-day forecast for a place (Open-Meteo).",
+            "{\"type\": \"object\", \"properties\": {\"place\": {\"type\": \"string\", \"description\": \"a city, such as Paris or Springfield, Illinois\"}}, \"required\": [\"place\"]}"));
     }
     if (c.files || c.web) {
         a.push(def("read_part", "Read one part of a long page or file that fetch_url or read_file stored (they give its page id, such as p1, and an outline).",
@@ -148,7 +169,7 @@ fn defs(c: *ToolCfg): Json {
             "{\"type\": \"object\", \"properties\": {\"page\": {\"type\": \"string\", \"description\": \"the page id, such as p1\"}, \"words\": {\"type\": \"string\"}}, \"required\": [\"page\", \"words\"]}"));
     }
     if (c.code) {
-        a.push(def("run_code", "Run a short program and return what it prints. python is Python 3; shell is PowerShell on Windows and sh elsewhere. It runs in the shared folder and is stopped after 30 seconds.",
+        a.push(def("run_code", "Run a short program and return what it prints. Asked to run code without being given any, write a short program yourself and run it; do not ask the user for it. python is Python 3; shell is PowerShell on Windows and sh elsewhere. It runs in the shared folder and is stopped after 30 seconds.",
             "{\"type\": \"object\", \"properties\": {\"language\": {\"enum\": [\"python\", \"shell\"]}, \"code\": {\"type\": \"string\"}}, \"required\": [\"language\", \"code\"]}"));
     }
     return a;
@@ -159,14 +180,22 @@ fn defs(c: *ToolCfg): Json {
 fn hint(names: []string): string {
     // Kept short: every extra sentence made qwen2.5-coder:7b follow it less.
     let s = "These tools are real: a call runs on the user's computer and its result comes back to you. Whenever a request needs one";
-    let uses = "";
-    if (names.contains("read_file") || names.contains("fetch_url")) { uses += " (a file or web address the user names"; }
-    if (names.contains("calculate")) { if (uses == "") { uses += " ("; } else { uses += ", "; } uses += "arithmetic"; }
-    if (names.contains("get_time")) { if (uses == "") { uses += " ("; } else { uses += ", "; } uses += "the date"; }
-    if (names.contains("run_code")) { if (uses == "") { uses += " ("; } else { uses += ", "; } uses += "running code"; }
-    if (uses != "") { uses += ")"; }
-    s += uses + ", call it instead of answering from memory or saying you cannot.";
-    if (names.contains("fetch_url")) { s += " fetch_url is live internet access."; }
+    let uses: []string;
+    if (names.contains("read_file") || names.contains("fetch_url")) { uses.push("a file or web address the user names"); }
+    if (names.contains("calculate")) { uses.push("arithmetic"); }
+    if (names.contains("convert_units")) { uses.push("unit conversions"); }
+    if (names.contains("date_calc")) { uses.push("dates and weekdays"); }
+    if (names.contains("count_text")) { uses.push("counting letters or words"); }
+    if (names.contains("web_search")) { uses.push("news, recent events and facts you are not sure of"); }
+    if (names.contains("weather")) { uses.push("the weather"); }
+    if (names.contains("run_code")) { uses.push("running code"); }
+    if (len(uses) > 0) {
+        s += " (";
+        for (i, len(uses)) { if (i > 0) { s += ", "; } s += uses[i]; }
+        s += ")";
+    }
+    s += ", call it instead of answering from memory or saying you cannot.";
+    if (names.contains("fetch_url")) { s += " You have live internet access."; }
     if (names.contains("run_code")) { s += " Asked to run code you were not given, write it yourself."; }
     if (names.contains("read_part")) { s += " Long pages and files are stored in parts: use search_page and read_part for the rest."; }
     s += " After a result, tell the user what it shows. To say what tools you have, just list them. Make calls; never show how one would look.";
@@ -187,6 +216,12 @@ fn run(c: *ToolCfg, tk: *Tokenizer, name: string, args: Json): string {
     if (!has(c, name)) { return "error: there is no tool called " + name; }
     if (name == "calculate") { return calculate(arg(args, "expression")); }
     if (name == "get_time") { return now_text(); }
+    if (name == "convert_units") { return convert_units(arg(args, "value"), arg(args, "from"), arg(args, "to")); }
+    if (name == "date_calc") { return date_calc(arg(args, "date"), arg(args, "add"), arg(args, "until")); }
+    if (name == "count_text") { return count_text(arg(args, "text"), arg(args, "find")); }
+    if (name == "web_search") { return web_search(arg(args, "query")); }
+    if (name == "wikipedia") { return wikipedia(c, tk, arg(args, "topic")); }
+    if (name == "weather") { return weather(arg(args, "place")); }
     if (name == "list_files") { return list_files(c, arg(args, "path")); }
     if (name == "read_file") { return read_file(c, tk, arg(args, "path")); }
     if (name == "fetch_url") { return fetch_url(c, tk, arg(args, "url")); }
@@ -1082,6 +1117,933 @@ fn search_page(c: *ToolCfg, tk: *Tokenizer, page: string, query: string): string
     }
     if (out == "") { return f"No part of page {p.id} ({p.source}) mentions " + query; }
     return f"Parts of page {p.id} ({p.source}) that mention it (read one with read_part):\n" + out;
+}
+
+// ---- convert_units ----
+//
+// Units by dimension, each with its size in the dimension's base unit (metre,
+// kilogram, cubic metre, ...). Temperatures are converted by formula.
+
+let g_unit_names: []string;
+let g_unit_dims: []string;
+let g_unit_facs: []float;
+
+priv fn unit_add(dim: string, fac: float, names: string) {
+    for (n in names.split("|")) {
+        g_unit_names.push(n);
+        g_unit_dims.push(dim);
+        g_unit_facs.push(fac);
+    }
+}
+
+priv fn units_init() {
+    if (len(g_unit_names) > 0) { return; }
+    unit_add("length", 1.0, "m|meter|metre|meters|metres");
+    unit_add("length", 1000.0, "km|kilometer|kilometre|kilometers|kilometres");
+    unit_add("length", 0.01, "cm|centimeter|centimetre|centimeters|centimetres");
+    unit_add("length", 0.001, "mm|millimeter|millimetre|millimeters|millimetres");
+    unit_add("length", 0.000001, "um|micrometer|micron|microns|micrometers");
+    unit_add("length", 0.000000001, "nm|nanometer|nanometers");
+    unit_add("length", 1609.344, "mi|mile|miles");
+    unit_add("length", 0.9144, "yd|yard|yards");
+    unit_add("length", 0.3048, "ft|foot|feet");
+    unit_add("length", 0.0254, "in|inch|inches");
+    unit_add("length", 1852.0, "nmi|nautical mile|nautical miles");
+    unit_add("length", 9460730472580800.0, "ly|light year|light years|light-year|light-years");
+    unit_add("length", 149597870700.0, "au|astronomical unit|astronomical units");
+    unit_add("mass", 1.0, "kg|kilogram|kilograms|kilo|kilos");
+    unit_add("mass", 0.001, "g|gram|grams|gramme|grammes");
+    unit_add("mass", 0.000001, "mg|milligram|milligrams");
+    unit_add("mass", 0.000000001, "ug|microgram|micrograms|mcg");
+    unit_add("mass", 1000.0, "t|tonne|tonnes|metric ton|metric tons");
+    unit_add("mass", 0.45359237, "lb|lbs|pound|pounds");
+    unit_add("mass", 0.028349523125, "oz|ounce|ounces");
+    unit_add("mass", 6.35029318, "st|stone|stones");
+    unit_add("mass", 907.18474, "ton|tons|short ton|short tons|us ton|us tons");
+    unit_add("mass", 1016.0469088, "long ton|long tons|imperial ton|imperial tons");
+    unit_add("volume", 0.001, "l|liter|litre|liters|litres");
+    unit_add("volume", 0.000001, "ml|milliliter|millilitre|milliliters|millilitres|cm3|cc|cubic centimeter|cubic centimeters");
+    unit_add("volume", 0.00001, "cl|centiliter|centilitre|centiliters");
+    unit_add("volume", 0.0001, "dl|deciliter|decilitre|deciliters");
+    unit_add("volume", 1.0, "m3|cubic meter|cubic metre|cubic meters|cubic metres");
+    unit_add("volume", 0.003785411784, "gal|gallon|gallons|us gallon|us gallons");
+    unit_add("volume", 0.00454609, "imperial gallon|imperial gallons|uk gallon|uk gallons");
+    unit_add("volume", 0.000946352946, "qt|quart|quarts");
+    unit_add("volume", 0.000473176473, "pt|pint|pints|us pint|us pints");
+    unit_add("volume", 0.000568261, "imperial pint|imperial pints|uk pint|uk pints");
+    unit_add("volume", 0.0002365882365, "cup|cups");
+    unit_add("volume", 0.0000295735295625, "fl oz|floz|fluid ounce|fluid ounces");
+    unit_add("volume", 0.0000147867647813, "tbsp|tablespoon|tablespoons");
+    unit_add("volume", 0.00000492892159375, "tsp|teaspoon|teaspoons");
+    unit_add("volume", 0.028316846592, "ft3|cubic foot|cubic feet|cu ft");
+    unit_add("volume", 0.000016387064, "in3|cubic inch|cubic inches|cu in");
+    unit_add("area", 1.0, "m2|sq m|square meter|square metre|square meters|square metres");
+    unit_add("area", 1000000.0, "km2|sq km|square kilometer|square kilometre|square kilometers|square kilometres");
+    unit_add("area", 0.0001, "cm2|sq cm|square centimeter|square centimeters");
+    unit_add("area", 10000.0, "ha|hectare|hectares");
+    unit_add("area", 4046.8564224, "acre|acres|ac");
+    unit_add("area", 0.09290304, "ft2|sq ft|square foot|square feet");
+    unit_add("area", 0.00064516, "in2|sq in|square inch|square inches");
+    unit_add("area", 0.83612736, "yd2|sq yd|square yard|square yards");
+    unit_add("area", 2589988.110336, "mi2|sq mi|square mile|square miles");
+    unit_add("speed", 1.0, "m/s|mps|meters per second|metres per second|meter per second");
+    unit_add("speed", 1.0 / 3.6, "km/h|kmh|kph|km/hr|kilometers per hour|kilometres per hour|kilometer per hour");
+    unit_add("speed", 0.44704, "mph|mi/h|miles per hour|mile per hour");
+    unit_add("speed", 1852.0 / 3600.0, "kn|kt|knot|knots");
+    unit_add("speed", 0.3048, "ft/s|fps|feet per second|foot per second");
+    unit_add("speed", 299792458.0, "c0|speed of light");
+    unit_add("time", 1.0, "s|sec|secs|second|seconds");
+    unit_add("time", 0.001, "ms|millisecond|milliseconds");
+    unit_add("time", 0.000001, "us|microsecond|microseconds");
+    unit_add("time", 60.0, "min|mins|minute|minutes");
+    unit_add("time", 3600.0, "h|hr|hrs|hour|hours");
+    unit_add("time", 86400.0, "d|day|days");
+    unit_add("time", 604800.0, "wk|week|weeks");
+    unit_add("time", 2629746.0, "month|months");
+    unit_add("time", 31556952.0, "yr|yrs|year|years");
+    unit_add("time", 315569520.0, "decade|decades");
+    unit_add("time", 3155695200.0, "century|centuries");
+    unit_add("data", 1.0, "byte|bytes");
+    unit_add("data", 0.125, "bit|bits");
+    unit_add("data", 1000.0, "kb|kilobyte|kilobytes");
+    unit_add("data", 1000000.0, "mb|megabyte|megabytes");
+    unit_add("data", 1000000000.0, "gb|gigabyte|gigabytes");
+    unit_add("data", 1000000000000.0, "tb|terabyte|terabytes");
+    unit_add("data", 1000000000000000.0, "pb|petabyte|petabytes");
+    unit_add("data", 1024.0, "kib|kibibyte|kibibytes");
+    unit_add("data", 1048576.0, "mib|mebibyte|mebibytes");
+    unit_add("data", 1073741824.0, "gib|gibibyte|gibibytes");
+    unit_add("data", 1099511627776.0, "tib|tebibyte|tebibytes");
+    unit_add("data", 125.0, "kbit|kbps|kilobit|kilobits");
+    unit_add("data", 125000.0, "mbit|mbps|megabit|megabits");
+    unit_add("data", 125000000.0, "gbit|gbps|gigabit|gigabits");
+    unit_add("energy", 1.0, "j|joule|joules");
+    unit_add("energy", 1000.0, "kj|kilojoule|kilojoules");
+    unit_add("energy", 1000000.0, "mj|megajoule|megajoules");
+    unit_add("energy", 4.184, "cal|calorie|calories");
+    unit_add("energy", 4184.0, "kcal|kilocalorie|kilocalories|food calorie|food calories");
+    unit_add("energy", 3600.0, "wh|watt hour|watt hours|watt-hour|watt-hours");
+    unit_add("energy", 3600000.0, "kwh|kilowatt hour|kilowatt hours|kilowatt-hour|kilowatt-hours");
+    unit_add("energy", 1055.05585262, "btu|btus");
+    unit_add("energy", 0.0000000000000000001602176634, "ev|electronvolt|electronvolts");
+    unit_add("pressure", 1.0, "pa|pascal|pascals");
+    unit_add("pressure", 1000.0, "kpa|kilopascal|kilopascals");
+    unit_add("pressure", 100000.0, "bar|bars");
+    unit_add("pressure", 100.0, "mbar|millibar|millibars|hpa|hectopascal|hectopascals");
+    unit_add("pressure", 6894.757293168, "psi");
+    unit_add("pressure", 101325.0, "atm|atmosphere|atmospheres");
+    unit_add("pressure", 133.322387415, "mmhg|torr");
+    unit_add("pressure", 3386.389, "inhg");
+    unit_add("power", 1.0, "w|watt|watts");
+    unit_add("power", 1000.0, "kw|kilowatt|kilowatts");
+    unit_add("power", 1000000.0, "megawatt|megawatts");
+    unit_add("power", 745.69987158227, "hp|horsepower");
+    unit_add("angle", 1.0, "deg|degree|degrees");
+    unit_add("angle", 180.0 / 3.141592653589793, "rad|radian|radians");
+    unit_add("angle", 1.0 / 60.0, "arcmin|arcminute|arcminutes");
+    unit_add("angle", 1.0 / 3600.0, "arcsec|arcsecond|arcseconds");
+    unit_add("angle", 360.0, "turn|turns|revolution|revolutions|rev");
+    unit_add("temperature", 0.0, "c|celsius|centigrade|degc");
+    unit_add("temperature", 0.0, "f|fahrenheit|degf");
+    unit_add("temperature", 0.0, "k|kelvin|kelvins");
+}
+
+priv fn unit_find(u0: string): int {
+    units_init();
+    let u = u0.trim().lower().replace("\xC2\xB0", "").replace("^", "").replace("\xC2\xB2", "2").replace("\xC2\xB3", "3").trim();
+    if (u.starts_with("degrees ")) { u = u.substring(8, -1).trim(); }
+    if (u.starts_with("degree ")) { u = u.substring(7, -1).trim(); }
+    if (u.ends_with(".")) { u = u.substring(0, len(u) - 1); }
+    for (i, len(g_unit_names)) { if (g_unit_names[i] == u) { return i; } }
+    if (u.ends_with("s") && len(u) > 2) {
+        let v = u.substring(0, len(u) - 1);
+        for (i, len(g_unit_names)) { if (g_unit_names[i] == v) { return i; } }
+    }
+    return -1;
+}
+
+// A value from a string that may be a sum ("5*12", "1/3"), or an error.
+priv fn number_of(s: string, out: *float): string {
+    let t = s.trim().replace(",", "");
+    if (t == "") { return "no value given"; }
+    let r = calculate(t);
+    if (r.starts_with("error")) { return "the value '" + s + "' is not a number"; }
+    let c = Calc { s: t };
+    let v = c_expr(&c);
+    *out = v;
+    return "";
+}
+
+// A number to about 10 significant digits, without float noise.
+priv fn short_num(v: float): string {
+    if (v == 0.0) { return "0"; }
+    let a = math.abs(v);
+    let mag = math.floor(math.log10(a));
+    let scale = math.pow(10.0, 9.0 - mag);
+    let r = math.round(v * scale) / scale;
+    let s: string = st_fmt_num(r);
+    return s;
+}
+
+priv fn temp_to_c(v: float, u: string): float {
+    if (u == "f") { return (v - 32.0) * 5.0 / 9.0; }
+    if (u == "k") { return v - 273.15; }
+    return v;
+}
+
+priv fn temp_from_c(v: float, u: string): float {
+    if (u == "f") { return v * 9.0 / 5.0 + 32.0; }
+    if (u == "k") { return v + 273.15; }
+    return v;
+}
+
+// A mixed amount, such as 5 ft 10 in, 5'10", 2 lb 3 oz or 1 h 30 min: its
+// total in the units of its last part (the unit's index in *unit), or "" when
+// it is not one.
+priv fn mixed_amount(s0: string, total: *float, unit: *int): string {
+    let s1 = s0.trim().lower();
+    // 2,716 ft: a comma between digits groups thousands
+    let s2 = "";
+    for (i, len(s1)) {
+        if (s1[i] == ',' && i > 0 && i + 1 < len(s1) && s1[i - 1] >= '0' && s1[i - 1] <= '9' && s1[i + 1] >= '0' && s1[i + 1] <= '9') { continue; }
+        s2 += s1[i];
+    }
+    let s = s2.replace("\"", " in ").replace("'", " ft ").replace(",", " ").replace(" and ", " ");
+    // split into numbers and words: "5ft10in" too
+    let toks: []string;
+    let cur = "";
+    let kind = 0;   // 1 number, 2 word
+    for (i, len(s)) {
+        let ch = s[i];
+        let k = 0;
+        if ((ch >= '0' && ch <= '9') || ch == '.') { k = 1; }
+        else if (ch != ' ' && ch != '\t') { k = 2; }
+        if (k != kind && cur != "") { toks.push(cur); cur = ""; }
+        if (k != 0) { cur += ch; }
+        kind = k;
+    }
+    if (cur != "") { toks.push(cur); }
+    if (len(toks) < 2) { return "no"; }
+    let base = 0.0;
+    let dim = "";
+    let last = -1;
+    let i = 0;
+    while (i < len(toks)) {
+        if (i + 1 >= len(toks)) { return "no"; }
+        let nv = 0.0;
+        if (number_of(toks[i], &nv) != "") { return "no"; }
+        // a unit may be two words: fl oz, sq ft
+        let u = unit_find(toks[i + 1]);
+        let used = 2;
+        if (i + 2 < len(toks) && unit_find(toks[i + 1] + " " + toks[i + 2]) >= 0) { u = unit_find(toks[i + 1] + " " + toks[i + 2]); used = 3; }
+        if (u < 0) { return "no"; }
+        if (dim != "" && g_unit_dims[u] != dim) { return "no"; }
+        if (g_unit_dims[u] == "temperature") { return "no"; }
+        dim = g_unit_dims[u];
+        base += nv * g_unit_facs[u];
+        last = u;
+        i += used;
+    }
+    *total = base / g_unit_facs[last];
+    *unit = last;
+    return "";
+}
+
+fn convert_units(value: string, from0: string, to: string): string {
+    let v = 0.0;
+    let from = from0;
+    let note = "";
+    let mu = -1;
+    let mt = 0.0;
+    if (mixed_amount(value, &mt, &mu) == "") {
+        v = mt;
+        from = g_unit_names[mu];
+        note = " (" + value.trim() + ")";
+    } else {
+        let e = number_of(value, &v);
+        if (e != "") { return "error: " + e + ". Give a number, or an amount with its units such as 5 ft 10 in."; }
+    }
+    if (unit_find(from) < 0 && from.trim() != "") {
+        // combined units ("ft in", "lb, oz"): the value is taken in the last one
+        let parts: []string;
+        for (w in from.lower().replace(",", " ").replace("_", " ").replace("+", " ").replace(" and ", " ").split(" ")) { if (w.trim() != "") { parts.push(w.trim()); } }
+        if (len(parts) >= 2 && unit_find(parts[len(parts) - 1]) >= 0 && unit_find(parts[0]) >= 0) {
+            from = parts[len(parts) - 1];
+            note = " (taken as " + short_num(v) + " " + from + "; for a mixed amount give the value as 5 ft 10 in)";
+        }
+    }
+    let a = unit_find(from);
+    if (a < 0) { return "error: unknown unit '" + from + "'. Use names such as km, mi, ft, in, kg, lb, oz, l, gal, cup, c, f, k, mph, km/h, kwh, psi, gb."; }
+    let tos: []string;
+    for (t in to.split(",")) { if (t.trim() != "") { tos.push(t.trim()); } }
+    if (len(tos) == 0) { return "error: no unit to convert to"; }
+    let out = "";
+    for (t in tos) {
+        let b = unit_find(t);
+        if (b < 0) { return "error: unknown unit '" + t + "'"; }
+        if (g_unit_dims[a] != g_unit_dims[b]) { return "error: " + from + " is a unit of " + g_unit_dims[a] + " and " + t + " of " + g_unit_dims[b] + "; they do not convert"; }
+        let r = 0.0;
+        if (g_unit_dims[a] == "temperature") {
+            r = temp_from_c(temp_to_c(v, g_unit_names[a].substring(0, 1)), g_unit_names[b].substring(0, 1));
+        } else {
+            r = v * g_unit_facs[a] / g_unit_facs[b];
+        }
+        if (out != "") { out += "\n"; }
+        out += short_num(v) + " " + from.trim() + note + " = " + short_num(r) + " " + t;
+    }
+    return out;
+}
+
+// ---- date_calc ----
+
+let const WEEKDAYS: string = "Sunday,Monday,Tuesday,Wednesday,Thursday,Friday,Saturday";
+let const MONTHS: string = "january,february,march,april,may,june,july,august,september,october,november,december";
+
+// Days since 1970-01-01 (proleptic Gregorian).
+priv fn days_of(y0: int, m: int, d: int): int {
+    let y = y0;
+    if (m <= 2) { y--; }
+    let era = y / 400;
+    if (y < 0 && y % 400 != 0) { era = (y - 399) / 400; }
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+priv fn date_of(z0: int): []int {
+    let z = z0 + 719468;
+    let era = z / 146097;
+    if (z < 0) { era = (z - 146096) / 146097; }
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + 3;
+    if (m > 12) { m -= 12; }
+    if (m <= 2) { y++; }
+    return [y, m, d];
+}
+
+priv fn days_in_month(y: int, m: int): int {
+    if (m == 12) { return days_of(y + 1, 1, 1) - days_of(y, 12, 1); }
+    return days_of(y, m + 1, 1) - days_of(y, m, 1);
+}
+
+priv fn weekday_of(z: int): string {
+    let w = ((z % 7) + 7 + 4) % 7;
+    return WEEKDAYS.split(",")[w];
+}
+
+priv fn date_text(z: int): string {
+    let ymd = date_of(z);
+    let mn = MONTHS.split(",")[ymd[1] - 1];
+    let cap = mn.substring(0, 1).upper() + mn.substring(1, -1);
+    return weekday_of(z) + ", " + cap + f" {ymd[2]}, {ymd[0]} ({ymd[0]}-" + pad2(ymd[1]) + "-" + pad2(ymd[2]) + ")";
+}
+
+priv fn today_days(): int {
+    let t = time.format("%Y-%m-%d");
+    return days_of(io.to_int(t.substring(0, 4)), io.to_int(t.substring(5, 2)), io.to_int(t.substring(8, 2)));
+}
+
+priv fn month_num(w: string): int {
+    let l = w.lower().replace(".", "");
+    let ms = MONTHS.split(",");
+    for (i, 12) {
+        if (l == ms[i] || (len(l) >= 3 && ms[i].starts_with(l))) { return i + 1; }
+    }
+    return 0;
+}
+
+priv fn all_digits(s: string): bool {
+    if (s == "") { return false; }
+    for (i, len(s)) { if (s[i] < '0' || s[i] > '9') { return false; } }
+    return true;
+}
+
+// A date as days since 1970: 2026-12-25, 12/25/2026 (month first), 25.12.2026,
+// December 25, 2026, 25 December 2026, Dec 25 (this year), today, tomorrow, yesterday.
+// Holidays on fixed dates, as "month day".
+priv fn holiday(s: string): string {
+    let t = s.replace("'", "").replace("\xE2\x80\x99", "").replace(" day", "").replace(" eve", " eve").trim();
+    if (t == "christmas" || t == "xmas") { return "december 25"; }
+    if (t == "christmas eve") { return "december 24"; }
+    if (t == "new years" || t == "new year" || t == "new years eve" || t == "nye") {
+        if (t.contains("eve") || t == "nye") { return "december 31"; }
+        return "january 1";
+    }
+    if (t == "halloween") { return "october 31"; }
+    if (t == "valentines" || t == "valentine") { return "february 14"; }
+    if (t == "independence" || t == "fourth of july" || t == "4th of july" || t == "july 4th") { return "july 4"; }
+    if (t == "st patricks" || t == "saint patricks") { return "march 17"; }
+    return "";
+}
+
+let g_no_year: bool = false;   // the last date parsed had no year
+
+priv fn parse_date(s0: string, out: *int): string {
+    g_no_year = false;
+    let s = s0.trim().lower().replace(",", " ");
+    // "December 25 - today", "until Christmas": the date part
+    for (cut in [" - today", " from today", "- today"]) { if (s.ends_with(cut)) { s = s.substring(0, len(s) - len(cut)).trim(); } }
+    for (pre in ["until ", "till ", "to "]) { if (s.starts_with(pre)) { s = s.substring(len(pre), -1).trim(); } }
+    if (s.starts_with("-") && len(s) > 5 && s[1] >= '0' && s[1] <= '9' && s.contains("-")) { s = s.substring(1, -1); }
+    if (holiday(s) != "") { s = holiday(s); }
+    if (s == "" || s == "today" || s == "now") { *out = today_days(); return ""; }
+    if (s == "tomorrow") { *out = today_days() + 1; return ""; }
+    if (s == "yesterday") { *out = today_days() - 1; return ""; }
+    let y = 0;
+    let m = 0;
+    let d = 0;
+    let parts: []string;
+    if (s.contains("-") && !s.contains(" ")) { parts = s.split("-"); }
+    else if (s.contains("/")) { parts = s.split("/"); }
+    else if (s.contains(".") && !s.contains(" ")) { parts = s.split("."); }
+    if (len(parts) == 3 && all_digits(parts[0]) && all_digits(parts[1]) && all_digits(parts[2])) {
+        if (len(parts[0]) == 4) { y = io.to_int(parts[0]); m = io.to_int(parts[1]); d = io.to_int(parts[2]); }
+        else if (s.contains(".")) { d = io.to_int(parts[0]); m = io.to_int(parts[1]); y = io.to_int(parts[2]); }
+        else { m = io.to_int(parts[0]); d = io.to_int(parts[1]); y = io.to_int(parts[2]); }
+        if (y < 100) { y += 2000; }
+    } else {
+        // words: a month name, a day, maybe a year
+        for (w0 in s.split(" ")) {
+            let w = w0.trim();
+            if (w == "" || w == "of" || w == "the") { continue; }
+            for (suf in ["st", "nd", "rd", "th"]) {
+                if (w.ends_with(suf) && all_digits(w.substring(0, len(w) - 2))) { w = w.substring(0, len(w) - 2); }
+            }
+            if (all_digits(w)) {
+                let n = io.to_int(w);
+                if (len(w) == 4) { y = n; } else if (d == 0) { d = n; } else { y = n; }
+            } else if (month_num(w) > 0) { m = month_num(w); }
+            else if (WEEKDAYS.lower().contains(w)) { continue; }
+            else { return "cannot read the date '" + s0 + "' (write it as 2026-12-25)"; }
+        }
+        if (y == 0) { y = date_of(today_days())[0]; g_no_year = true; }
+    }
+    if (m < 1 || m > 12 || d < 1 || d > days_in_month(y, m)) { return "'" + s0 + "' is not a real date"; }
+    *out = days_of(y, m, d);
+    return "";
+}
+
+// "3 weeks", "-10 days", "2 months", "1 year 6 months": added to a date.
+priv fn add_to(z: int, add: string, err_out: *string): int {
+    let words: []string;
+    for (w in add.lower().replace(",", " ").replace(" and ", " ").split(" ")) { if (w.trim() != "") { words.push(w.trim()); } }
+    let r = z;
+    let i = 0;
+    while (i < len(words)) {
+        let ns = words[i];
+        let sign = 1;
+        if (ns.starts_with("+")) { ns = ns.substring(1, -1); }
+        if (ns.starts_with("-")) { sign = -1; ns = ns.substring(1, -1); }
+        if (!all_digits(ns)) { *err_out = "cannot read '" + add + "' (write it as 30 days, -2 weeks or 3 months)"; return z; }
+        let n = io.to_int(ns) * sign;
+        let unit = "days";
+        if (i + 1 < len(words)) { unit = words[i + 1]; i++; }
+        i++;
+        if (unit.starts_with("day")) { r += n; }
+        else if (unit.starts_with("week")) { r += n * 7; }
+        else if (unit.starts_with("month") || unit.starts_with("year")) {
+            let ymd = date_of(r);
+            let months = n;
+            if (unit.starts_with("year")) { months = n * 12; }
+            let total = ymd[0] * 12 + (ymd[1] - 1) + months;
+            let ny = total / 12;
+            let nm = total % 12 + 1;
+            let nd = ymd[2];
+            if (nd > days_in_month(ny, nm)) { nd = days_in_month(ny, nm); }
+            r = days_of(ny, nm, nd);
+        } else { *err_out = "unknown unit '" + unit + "' (days, weeks, months, years)"; return z; }
+    }
+    return r;
+}
+
+fn date_calc(date: string, add0: string, until0: string): string {
+    let add = add0;
+    let until = until0;
+    // a date where an amount was expected ("December 25 - today"): the date to count to
+    let date1 = date;
+    if (add.trim() != "") {
+        let probe = 0;
+        let ae0 = "";
+        add_to(0, add, &ae0);
+        if (ae0 != "" && parse_date(add, &probe) == "") {
+            // the dates given, wherever they were put: count from today (or the
+            // first) to the other
+            let ds: []string;
+            if (date.trim() != "") { ds.push(date); }
+            if (until.trim() != "") { ds.push(until); }
+            ds.push(add);
+            add = "";
+            if (len(ds) == 1) { date1 = "today"; until = ds[0]; }
+            else {
+                let ti = -1;
+                for (i, len(ds)) {
+                    let zz = 0;
+                    if (parse_date(ds[i], &zz) == "" && zz == today_days() && ti < 0) { ti = i; }
+                }
+                if (ti < 0) { ti = 0; }
+                date1 = ds[ti];
+                until = ds[1 - ti];
+                if (ti > 1) { until = ds[0]; }
+            }
+        }
+    }
+    let z = 0;
+    let e = parse_date(date1, &z);
+    if (e != "") { return "error: " + e; }
+    let t = today_days();
+    let out = date_text(z);
+    if (z == t) { out += ", today"; }
+    else if (add.trim() == "" && until.trim() == "") {
+        let diff = z - t;
+        if (diff > 0) { out += f"; {diff} days from today"; } else { out += f"; {-diff} days ago"; }
+    }
+    if (add.trim() != "") {
+        let ae = "";
+        let r = add_to(z, add, &ae);
+        if (ae != "") { return "error: " + ae; }
+        out += "\n" + add.trim() + " later: " + date_text(r);
+    }
+    if (until.trim() != "") {
+        let z2 = 0;
+        let e2 = parse_date(until, &z2);
+        if (e2 != "") { return "error: " + e2; }
+        // "December 25" with no year, already past: the next one
+        if (g_no_year && z2 < z) {
+            let ymd = date_of(z2);
+            z2 = days_of(ymd[0] + 1, ymd[1], ymd[2]);
+        }
+        let diff = z2 - z;
+        let ad = diff;
+        if (ad < 0) { ad = -ad; }
+        out += "\nto " + date_text(z2) + f": {diff} days";
+        if (ad >= 7) { out += f" ({ad / 7} weeks and {ad % 7} days)"; }
+        // whole months and years, as people count them
+        let a = date_of(z);
+        let b = date_of(z2);
+        if (diff < 0) { let tmp = a; a = b; b = tmp; }
+        let months = (b[0] - a[0]) * 12 + (b[1] - a[1]);
+        if (b[2] < a[2]) { months--; }
+        if (months >= 12) { out += f"; {months / 12} years and {months % 12} months"; }
+        else if (months >= 1) { out += f"; {months} months"; }
+        if (diff < 0) {
+            out += " (the second date is earlier)";
+            // counting from today to a past date: most likely the coming one was meant
+            // (models often assume the year their training ended)
+            if (z == today_days()) {
+                let md = date_of(z2);
+                let ty = date_of(z)[0];
+                let nz = days_of(ty, md[1], md[2]);
+                if (md[1] == 2 && md[2] == 29) { nz = z - 1; }
+                if (nz < z) { nz = days_of(ty + 1, md[1], md[2]); }
+                if (nz >= z) { out += "\nToday is " + date_text(z) + f". The next one is " + date_text(nz) + f": in {nz - z} days."; }
+            }
+        }
+    }
+    return out;
+}
+
+// ---- count_text ----
+
+fn count_text(text: string, find: string): string {
+    let chars = 0;
+    let nospace = 0;
+    let letters = 0;
+    let digits = 0;
+    let words = 0;
+    let lines = 1;
+    let inword = false;
+    for (i, len(text)) {
+        let ch = text[i];
+        let b = (int)ch & 255;
+        if ((b & 0xC0) != 0x80) {   // the first byte of a character
+            chars++;
+            if (ch != ' ' && ch != '\n' && ch != '\t' && ch != '\r') { nospace++; }
+            if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || b >= 0xC0) { letters++; }
+            if (ch >= '0' && ch <= '9') { digits++; }
+        }
+        let sp = ch == ' ' || ch == '\n' || ch == '\t' || ch == '\r';
+        if (ch == '\n') { lines++; }
+        if (!sp && !inword) { words++; }
+        inword = !sp;
+    }
+    let out = f"{chars} characters ({nospace} not counting spaces), {letters} letters, {digits} digits, {words} words, {lines} lines";
+    let t = text.trim();
+    if (!t.contains(" ") && len(t) > 0 && len(t) <= 60) {
+        // one word: spelled out, so letters can be checked one by one
+        let sp = "";
+        for (i, len(t)) {
+            if (((int)t[i] & 0xC0) == 0x80) { sp += t[i]; continue; }
+            if (sp != "") { sp += "-"; }
+            sp += t[i];
+        }
+        out += "\nspelled out: " + sp;
+        let rev = "";
+        let k = len(t) - 1;
+        while (k >= 0) {
+            // keep each character's bytes in order
+            let s0 = k;
+            while (s0 > 0 && ((int)t[s0] & 0xC0) == 0x80) { s0--; }
+            rev += t.substring(s0, k - s0 + 1);
+            k = s0 - 1;
+        }
+        out += "\nreversed: " + rev;
+        // each letter's count, so a question about any of them is answered
+        let order = "";
+        let counts: []int;
+        let lw = t.lower();
+        for (i, len(lw)) {
+            let ch = lw[i];
+            if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'))) { continue; }
+            let k = order.index_of(lw.substring(i, 1), 0);
+            if (k < 0) { order += ch; counts.push(1); } else { counts[k] = counts[k] + 1; }
+        }
+        let tally = "";
+        for (i, len(order)) { if (tally != "") { tally += ", "; } tally += order.substring(i, 1) + f" {counts[i]}"; }
+        if (tally != "") { out += "\neach letter: " + tally; }
+    }
+    if (find != "") {
+        let lt = text.lower();
+        let lf = find.lower();
+        let n = 0;
+        let pos: []int;
+        let at = lt.index_of(lf, 0);
+        while (at >= 0) {
+            n++;
+            // the position in characters, from 1
+            let cpos = 1;
+            for (i, at) { if (((int)text[i] & 0xC0) != 0x80) { cpos++; } }
+            if (len(pos) < 50) { pos.push(cpos); }
+            at = lt.index_of(lf, at + len(lf));
+        }
+        let ps = "";
+        for (p in pos) { if (ps != "") { ps += ", "; } ps += f"{p}"; }
+        let cs = 0;
+        let at2 = text.index_of(find, 0);
+        while (at2 >= 0) { cs++; at2 = text.index_of(find, at2 + len(find)); }
+        out += "\n\"" + find + f"\" appears {n} times";
+        if (cs != n) { out += f" ({cs} with the same capitals)"; }
+        if (n > 0) { out += " at character " + ps; }
+    }
+    return out;
+}
+
+// ---- web_search, wikipedia, weather ----
+
+priv fn url_enc(s: string): string {
+    let hex = "0123456789ABCDEF";
+    let out = "";
+    for (i, len(s)) {
+        let ch = s[i];
+        let b = (int)ch & 255;
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.' || ch == '~') { out += ch; }
+        else if (ch == ' ') { out += "+"; }
+        else { out += "%"; out += hex[b >> 4]; out += hex[b & 15]; }
+    }
+    return out;
+}
+
+priv fn hexv(ch: char): int {
+    if (ch >= '0' && ch <= '9') { return (int)ch - 48; }
+    if (ch >= 'a' && ch <= 'f') { return (int)ch - 87; }
+    if (ch >= 'A' && ch <= 'F') { return (int)ch - 55; }
+    return -1;
+}
+
+priv fn url_dec(s: string): string {
+    let out = "";
+    let i = 0;
+    while (i < len(s)) {
+        if (s[i] == '%' && i + 2 < len(s) && hexv(s[i + 1]) >= 0 && hexv(s[i + 2]) >= 0) {
+            out += (char)(hexv(s[i + 1]) * 16 + hexv(s[i + 2]));
+            i += 3;
+        } else if (s[i] == '+') { out += " "; i++; }
+        else { out += s[i]; i++; }
+    }
+    return out;
+}
+
+priv fn web_get(url: string): Result[string] {
+    let r = http.request("GET", url, "", ["User-Agent: Mozilla/5.0 (compatible; Strata local LLM runtime)", "Accept: text/html,application/json;q=0.9,*/*;q=0.5"]);
+    if (!r.ok()) { return err(r.error()); }
+    let resp = r.value();
+    if (resp.status >= 400) { return err(f"the server answered HTTP {resp.status}"); }
+    return ok(resp.body);
+}
+
+priv fn one_line(s: string): string {
+    let t = s.replace("\n", " ").replace("\t", " ").trim();
+    while (t.contains("  ")) { t = t.replace("  ", " "); }
+    return t;
+}
+
+priv fn b64v(ch: char): int {
+    if (ch >= 'A' && ch <= 'Z') { return (int)ch - 65; }
+    if (ch >= 'a' && ch <= 'z') { return (int)ch - 71; }
+    if (ch >= '0' && ch <= '9') { return (int)ch + 4; }
+    if (ch == '-' || ch == '+') { return 62; }
+    if (ch == '_' || ch == '/') { return 63; }
+    return -1;
+}
+
+// base64 (standard or URL-safe, padding optional) to bytes.
+priv fn b64_dec(s: string): string {
+    let out = "";
+    let acc = 0;
+    let bits = 0;
+    for (i, len(s)) {
+        let v = b64v(s[i]);
+        if (v < 0) { continue; }
+        acc = ((acc << 6) | v) & 0xFFFFFF;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out += (char)((acc >> bits) & 255);
+        }
+    }
+    return out;
+}
+
+// DuckDuckGo's HTML results; "" when it gave none (it answers bursts of
+// requests with a challenge page instead).
+priv fn ddg_results(q: string): string {
+    let r = web_get("https://html.duckduckgo.com/html/?q=" + url_enc(q));
+    if (!r.ok()) { return ""; }
+    let body = r.value();
+    let out = "";
+    let n = 0;
+    let at = body.index_of("class=\"result__a\"", 0);
+    while (at >= 0 && n < 6) {
+        let next = body.index_of("class=\"result__a\"", at + 10);
+        let block = "";
+        if (next < 0) { block = body.substring(at, -1); } else { block = body.substring(at, next - at); }
+        // the result's link: DuckDuckGo's redirect, with the real address in uddg=
+        let hs = block.index_of("href=\"", 0) + 6;
+        let he = block.index_of("\"", hs);
+        let href = block.substring(hs, he - hs).replace("&amp;", "&");
+        let u = href;
+        let k = href.index_of("uddg=", 0);
+        if (k >= 0) {
+            u = href.substring(k + 5, -1);
+            let amp = u.index_of("&", 0);
+            if (amp >= 0) { u = u.substring(0, amp); }
+            u = url_dec(u);
+        }
+        let ts = block.index_of(">", he) + 1;
+        let te = block.index_of("</a>", ts);
+        let title = one_line(html_text(block.substring(ts, te - ts)));
+        let snippet = "";
+        let sk = block.index_of("class=\"result__snippet\"", 0);
+        if (sk >= 0) {
+            let ss = block.index_of(">", sk) + 1;
+            let se = block.index_of("</a>", ss);
+            if (se > ss) { snippet = one_line(html_text(block.substring(ss, se - ss))); }
+        }
+        let ad = u.contains("duckduckgo.com/y.js") || block.contains("result--ad");
+        if (!ad && u.starts_with("http") && title != "") {
+            n++;
+            out += f"{n}. " + title + "\n   " + u + "\n";
+            if (snippet != "") { out += "   " + snippet + "\n"; }
+        }
+        at = next;
+    }
+    return out;
+}
+
+// Bing's results: links go through its redirect, with the address in u=a1<base64>.
+priv fn bing_results(q: string): string {
+    let r = web_get("https://www.bing.com/search?setlang=en&q=" + url_enc(q));
+    if (!r.ok()) { return ""; }
+    let body = r.value();
+    let out = "";
+    let n = 0;
+    let at = body.index_of("<li class=\"b_algo\"", 0);
+    while (at >= 0 && n < 6) {
+        let next = body.index_of("<li class=\"b_algo\"", at + 10);
+        let block = "";
+        if (next < 0) { block = body.substring(at, -1); } else { block = body.substring(at, next - at); }
+        let h2 = block.index_of("<h2", 0);
+        if (h2 < 0) { at = next; continue; }
+        let hs = block.index_of("href=\"", h2) + 6;
+        let he = block.index_of("\"", hs);
+        let href = block.substring(hs, he - hs).replace("&amp;", "&");
+        let u = href;
+        let k = href.index_of("&u=", 0);
+        if (k < 0) { k = href.index_of("?u=", 0); }
+        if (k >= 0) {
+            let enc = href.substring(k + 3, -1);
+            let amp = enc.index_of("&", 0);
+            if (amp >= 0) { enc = enc.substring(0, amp); }
+            if (enc.starts_with("a1")) { enc = enc.substring(2, -1); }
+            u = b64_dec(enc);
+        }
+        let ts = block.index_of(">", he) + 1;
+        let te = block.index_of("</a>", ts);
+        let title = one_line(html_text(block.substring(ts, te - ts)));
+        let snippet = "";
+        let ps = block.index_of("<p", te);
+        if (ps >= 0) {
+            let ss = block.index_of(">", ps) + 1;
+            let se = block.index_of("</p>", ss);
+            let more = block.index_of("<a class=\"b_algoReadMore\"", ss);
+            if (more >= 0 && (se < 0 || more < se)) { se = more; }
+            if (se > ss) { snippet = one_line(html_text(block.substring(ss, se - ss))); }
+        }
+        if (u.starts_with("http") && title != "") {
+            n++;
+            out += f"{n}. " + title + "\n   " + u + "\n";
+            if (snippet != "") { out += "   " + snippet + "\n"; }
+        }
+        at = next;
+    }
+    return out;
+}
+
+fn web_search(query: string): string {
+    let q = query.trim();
+    if (q == "") { return "error: no search words"; }
+    let engine = "DuckDuckGo";
+    let out = ddg_results(q);
+    if (out == "") { engine = "Bing"; out = bing_results(q); }
+    if (out == "") { return "no results for " + q + " (DuckDuckGo and Bing gave none)"; }
+    return "Search results for \"" + q + "\" (" + engine + "):\n" + out + "[fetch_url reads any of these pages in full]";
+}
+
+fn wikipedia(c: *ToolCfg, tk: *Tokenizer, topic: string): string {
+    let t = topic.trim();
+    if (t == "") { return "error: no topic"; }
+    let sr = web_get("https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=3&srsearch=" + url_enc(t));
+    if (!sr.ok()) { return "error: Wikipedia did not answer: " + sr.error(); }
+    let sj: Json = json.parse(sr.value());
+    let hits = sj.get("query").get("search");
+    if (!hits.is_array() || hits.len() == 0) { return "Wikipedia has no article about " + t; }
+    let title = hits.get(0).get("title").as_string();
+    let er = web_get("https://en.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&redirects=1&format=json&titles=" + url_enc(title));
+    if (!er.ok()) { return "error: Wikipedia did not answer: " + er.error(); }
+    let ej: Json = json.parse(er.value());
+    let pages = ej.get("query").get("pages");
+    let text = "";
+    for (k in pages.keys()) { text = pages.get(k).get("extract").as_string(); }
+    if (text == "") { return "error: the article " + title + " has no text"; }
+    while (text.contains("\n\n\n")) { text = text.replace("\n\n\n", "\n\n"); }
+    let url = "https://en.wikipedia.org/wiki/" + title.replace(" ", "_");
+    let others = "";
+    for (i, hits.len()) { if (i > 0) { if (others != "") { others += ", "; } others += hits.get(i).get("title").as_string(); } }
+    let note = "";
+    if (others != "") { note = "\n[Other articles that matched: " + others + "]"; }
+    let i = store(c, tk, url, "Wikipedia: " + title, text, text_hash(text));
+    if (i >= 0) { return page_intro(tk, i) + note; }
+    return "Wikipedia: " + title + " (" + url + ")\n\n" + text + note;
+}
+
+priv fn wmo_text(code: int): string {
+    if (code == 0) { return "clear sky"; }
+    if (code == 1) { return "mainly clear"; }
+    if (code == 2) { return "partly cloudy"; }
+    if (code == 3) { return "overcast"; }
+    if (code == 45 || code == 48) { return "fog"; }
+    if (code >= 51 && code <= 55) { return "drizzle"; }
+    if (code == 56 || code == 57) { return "freezing drizzle"; }
+    if (code == 61) { return "light rain"; }
+    if (code == 63) { return "rain"; }
+    if (code == 65) { return "heavy rain"; }
+    if (code == 66 || code == 67) { return "freezing rain"; }
+    if (code == 71) { return "light snow"; }
+    if (code == 73) { return "snow"; }
+    if (code == 75) { return "heavy snow"; }
+    if (code == 77) { return "snow grains"; }
+    if (code >= 80 && code <= 82) { return "rain showers"; }
+    if (code == 85 || code == 86) { return "snow showers"; }
+    if (code == 95) { return "thunderstorm"; }
+    if (code == 96 || code == 99) { return "thunderstorm with hail"; }
+    return f"weather code {code}";
+}
+
+priv fn c_and_f(c: float): string {
+    let f = c * 9.0 / 5.0 + 32.0;
+    return f"{c:.1}" + " \xC2\xB0C (" + f"{f:.1}" + " \xC2\xB0F)";
+}
+
+priv fn us_state(ab: string): string {
+    let pairs = "al:alabama,ak:alaska,az:arizona,ar:arkansas,ca:california,co:colorado,ct:connecticut,de:delaware,fl:florida,ga:georgia,hi:hawaii,id:idaho,il:illinois,in:indiana,ia:iowa,ks:kansas,ky:kentucky,la:louisiana,me:maine,md:maryland,ma:massachusetts,mi:michigan,mn:minnesota,ms:mississippi,mo:missouri,mt:montana,ne:nebraska,nv:nevada,nh:new hampshire,nj:new jersey,nm:new mexico,ny:new york,nc:north carolina,nd:north dakota,oh:ohio,ok:oklahoma,or:oregon,pa:pennsylvania,ri:rhode island,sc:south carolina,sd:south dakota,tn:tennessee,tx:texas,ut:utah,vt:vermont,va:virginia,wa:washington,wv:west virginia,wi:wisconsin,wy:wyoming,dc:district of columbia";
+    for (p in pairs.split(",")) {
+        let kv = p.split(":");
+        if (kv[0] == ab) { return kv[1]; }
+    }
+    return "";
+}
+
+fn weather(place: string): string {
+    let p = place.trim();
+    if (p == "") { return "error: no place given"; }
+    // "Springfield, Illinois": the name to look up, then the rest to pick among matches
+    let name = p;
+    let rest = "";
+    let comma = p.index_of(",", 0);
+    if (comma >= 0) { name = p.substring(0, comma).trim(); rest = p.substring(comma + 1, -1).trim().lower(); }
+    let gr = web_get("https://geocoding-api.open-meteo.com/v1/search?count=10&format=json&name=" + url_enc(name));
+    if (!gr.ok()) { return "error: the place lookup failed: " + gr.error(); }
+    let gj: Json = json.parse(gr.value());
+    let res = gj.get("results");
+    if (!res.is_array() || res.len() == 0) { return "error: no place called " + p + " was found"; }
+    let pick = 0;
+    if (rest != "") {
+        let state = "";
+        if (len(rest) == 2) { state = us_state(rest); }
+        for (i, res.len()) {
+            let g = res.get(i);
+            let a1 = g.get("admin1").as_string().lower();
+            let co = g.get("country").as_string().lower();
+            let cc = g.get("country_code").as_string().lower();
+            if (a1 == rest || co == rest || cc == rest || a1.starts_with(rest) || co.starts_with(rest) || (state != "" && cc == "us" && a1 == state)) { pick = i; break; }
+        }
+    }
+    let g = res.get(pick);
+    let where = g.get("name").as_string();
+    if (g.get("admin1").as_string() != "") { where += ", " + g.get("admin1").as_string(); }
+    if (g.get("country").as_string() != "") { where += ", " + g.get("country").as_string(); }
+    let lat = g.get("latitude").as_float();
+    let lon = g.get("longitude").as_float();
+    let url = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&timezone=auto&forecast_days=3"
+        + "&current=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,weather_code,wind_speed_10m"
+        + "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max";
+    let wr = web_get(url);
+    if (!wr.ok()) { return "error: the forecast failed: " + wr.error(); }
+    let wj: Json = json.parse(wr.value());
+    let cur = wj.get("current");
+    if (!cur.is_object()) { return "error: no forecast for " + where; }
+    let wind = cur.get("wind_speed_10m").as_float();
+    let mph = wind * 0.621371;
+    let hum = cur.get("relative_humidity_2m").as_int();
+    let out = "Weather in " + where + " (local time " + cur.get("time").as_string().replace("T", " ") + "):\n";
+    out += "now: " + wmo_text(cur.get("weather_code").as_int()) + ", " + c_and_f(cur.get("temperature_2m").as_float());
+    out += ", feels like " + c_and_f(cur.get("apparent_temperature").as_float());
+    out += f", humidity {hum}%, wind {wind:.0} km/h ({mph:.0} mph)";
+    let pr = cur.get("precipitation").as_float();
+    if (pr > 0.0) { out += f", precipitation {pr:.1} mm"; }
+    let d = wj.get("daily");
+    let days = d.get("time");
+    for (i, days.len()) {
+        let day = days.get(i).as_string();
+        let z = 0;
+        let label = day;
+        if (parse_date(day, &z) == "") { label = weekday_of(z) + " " + day; }
+        out += "\n" + label + ": " + wmo_text(d.get("weather_code").get(i).as_int());
+        out += ", high " + c_and_f(d.get("temperature_2m_max").get(i).as_float());
+        out += ", low " + c_and_f(d.get("temperature_2m_min").get(i).as_float());
+        let pp = d.get("precipitation_probability_max").get(i);
+        if (pp.is_number()) {
+            let ppi = pp.as_int();
+            out += f", {ppi}% chance of rain or snow";
+        }
+    }
+    return out;
 }
 
 // ---- run_code ----

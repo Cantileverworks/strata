@@ -41,6 +41,52 @@ fn main(args: []string): int {
     has("junk", tools.calculate("2 2"), "error");
     has("nan", tools.calculate("sqrt(-1)"), "error");
 
+    // convert_units
+    check("km to mi", tools.convert_units("5", "km", "mi"), "5 km = 3.106855961 mi");
+    check("f to c", tools.convert_units("98.6", "f", "c"), "98.6 f = 37 c");
+    check("c to f,k", tools.convert_units("100", "celsius", "fahrenheit, kelvin"), "100 celsius = 212 fahrenheit\n100 celsius = 373.15 kelvin");
+    check("cups to ml", tools.convert_units("2", "cups", "ml"), "2 cups = 473.176473 ml");
+    check("lb to kg", tools.convert_units("150", "lbs", "kg"), "150 lbs = 68.0388555 kg");
+    check("mph", tools.convert_units("60", "mph", "km/h"), "60 mph = 96.56064 km/h");
+    check("gib", tools.convert_units("1", "GiB", "MB"), "1 GiB = 1073.741824 MB");
+    check("degrees symbol", tools.convert_units("0", "\xC2\xB0C", "\xC2\xB0F"), "0 \xC2\xB0C = 32 \xC2\xB0F");
+    check("sum value", tools.convert_units("5*12", "in", "ft"), "60 in = 5 ft");
+    check("acre", tools.convert_units("1", "acre", "sq ft"), "1 acre = 43560 sq ft");
+    has("mismatch", tools.convert_units("1", "kg", "km"), "do not convert");
+    has("mixed", tools.convert_units("5 ft 10 in", "", "cm"), "= 177.8 cm");
+    has("mixed quotes", tools.convert_units("5'10\"", "", "cm"), "= 177.8 cm");
+    has("mixed lb oz", tools.convert_units("2 lb 3 oz", "", "kg"), "= 0.9922333094 kg");
+    has("combined unit", tools.convert_units("70", "ft, in", "cm"), "(taken as 70 in; ");
+    has("combined unit value", tools.convert_units("70", "ft_in", "cm"), "= 177.8 cm");
+    has("christmas", tools.date_calc("2026-12-11", "", "Christmas"), ": 14 days");
+    has("add is a date", tools.date_calc("2026-12-11", "December 25 - today", ""), ": 14 days");
+    has("no year, next one", tools.date_calc("2026-12-26", "", "December 25"), ": 364 days");
+    has("no date", tools.date_calc("", "", "2026-12-25"), "Friday, December 25, 2026");
+    has("stale year", tools.date_calc("today", "", "2023-12-25"), "The next one is ");
+    has("date in add", tools.date_calc("2026-12-11", "December 25", ""), ": 14 days");
+    has("swapped", tools.date_calc("", "2026-12-25", "today"), "Friday, December 25, 2026");
+    has("tally", tools.count_text("strawberry", ""), "each letter: s 1, t 1, r 3, a 1, w 1, b 1, e 1, y 1");
+    has("thousands", tools.convert_units("2,716 ft", "ft", "m"), "= 827.8368 m");
+    has("new years", tools.date_calc("2026-12-11", "", "new year's day"), "January 1, 2027");
+    has("unknown unit", tools.convert_units("1", "furlongz", "m"), "unknown unit");
+    // date_calc
+    check("weekday", tools.date_calc("2026-12-25", "", "").substring(0, 37), "Friday, December 25, 2026 (2026-12-25");
+    has("until", tools.date_calc("2026-01-01", "", "2026-12-25"), ": 358 days (51 weeks and 1 days); 11 months");
+    has("add days", tools.date_calc("2026-12-11", "100 days", ""), "100 days later: Sunday, March 21, 2027");
+    has("add months clamps", tools.date_calc("2027-01-31", "1 month", ""), "Sunday, February 28, 2027");
+    has("leap", tools.date_calc("2024-01-31", "1 month", ""), "Thursday, February 29, 2024");
+    has("words", tools.date_calc("July 4, 1776", "", ""), "Thursday, July 4, 1776");
+    has("us slashes", tools.date_calc("12/25/2026", "", ""), "Friday, December 25, 2026");
+    has("years", tools.date_calc("1990-05-15", "", "2026-12-11"), "36 years and 6 months");
+    has("minus weeks", tools.date_calc("2026-12-11", "-2 weeks", ""), "Friday, November 27, 2026");
+    has("bad date", tools.date_calc("2026-02-30", "", ""), "not a real date");
+    has("today", tools.date_calc("today", "", ""), ", today");
+    // count_text
+    has("strawberry", tools.count_text("strawberry", "r"), "\"r\" appears 3 times at character 3, 8, 9");
+    has("spelled", tools.count_text("strawberry", ""), "spelled out: s-t-r-a-w-b-e-r-r-y\nreversed: yrrebwarts");
+    has("words count", tools.count_text("The quick brown fox jumps", ""), "25 characters (21 not counting spaces), 21 letters, 0 digits, 5 words, 1 lines");
+    has("case", tools.count_text("Banana bandana", "ban"), "\"ban\" appears 2 times (1 with the same capitals) at character 1, 8");
+    has("unicode", tools.count_text("caf\xC3\xA9", "\xC3\xA9"), "4 characters");
     has("time", tools.now_text(), "UTC");
     io.println("time: " + tools.now_text());
 
@@ -58,7 +104,7 @@ fn main(args: []string): int {
     let tk = tkr.value();
     tools.fit_context(&c, 4096);   // parts of 819 tokens
     has("summary", tools.summary(&c), "run_code");
-    if (tools.defs(&c).len() != 8) { io.println("FAIL defs count"); fails++; }
+    if (tools.defs(&c).len() != 14) { io.println("FAIL defs count"); fails++; }
     has("list", tools.list_files(&c, "."), "tools.nxa");
     has("list sub", tools.list_files(&c, "native"), "strata_native.c");
     // a long file: stored, in parts of whole lines
@@ -103,7 +149,7 @@ fn main(args: []string): int {
     let none: ToolCfg = tools.parse("none", "").value();
     if (tools.any(&none)) { io.println("FAIL none"); fails++; }
     let dc: ToolCfg = tools.parse("default", "").value();
-    check("default", tools.summary(&dc).substring(0, 42), "calculate, get_time, list_files, read_file");
+    check("default", tools.summary(&dc).substring(0, 77), "calculate, convert_units, get_time, date_calc, count_text, list_files, read_f");
 
     let ux = "((487 * 39) - (144 / 12)^2 + (7^4 - 193)) / (18 + 6 * 3)";
     check("user math", tools.math_of(ux), ux);
@@ -126,6 +172,24 @@ fn main(args: []string): int {
     has("long page search", tools.search_page(&c, &tk, "https://github.com/Cantileverworks/strata", "license"), "part ");
     let gh2 = tools.fetch_url(&c, &tk, "https://github.com/Cantileverworks/strata");
     check("refetch keeps id", gh2.substring(0, 300), gh.substring(0, 300));
+    // web_search, wikipedia, weather (live services)
+    let ws = tools.web_search("tallest building in the world");
+    has("search", ws, "1. ");
+    has("search link", ws, "https://");
+    if (ws.contains("duckduckgo.com/l/")) { io.println("FAIL search: redirect links left in"); fails++; }
+    io.println("search: " + ws.replace("\n", " | ").substring(0, 300));
+    let wk = tools.wikipedia(&c, &tk, "Burj Khalifa");
+    has("wikipedia", wk, "Burj Khalifa");
+    has("wikipedia stored", wk, "stored as page p");
+    io.println("wikipedia: " + wk.replace("\n", " | ").substring(0, 300));
+    has("wikipedia none", tools.wikipedia(&c, &tk, "zzqqxxjjvv qqzzkk"), "no article");
+    let wx = tools.weather("Chicago, IL");
+    has("weather", wx, "Weather in Chicago, Illinois, United States");
+    has("weather now", wx, "now: ");
+    has("weather days", wx, "high ");
+    io.println("weather: " + wx.replace("\n", " | "));
+    has("weather paris", tools.weather("Paris, France"), "Paris, \xC3\x8Ele-de-France");
+    has("weather none", tools.weather("Zzqqxxville"), "no place called");
     io.println("github: " + gh.replace("\n", " | ").substring(0, 300));
     has("fetch", page, "Example Domain");
     io.println("fetch: " + page.replace("\n", " | ").substring(0, 200));

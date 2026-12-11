@@ -483,10 +483,15 @@ function messageEl(chat, m, idx) {
 
 // One built-in tool call: what it did, in a line, and its result when opened.
 const STEP = { calculate: "Calculated", get_time: "Checked the time", list_files: "Listed", read_file: "Read",
-  fetch_url: "Fetched", run_code: "Ran", search_page: "Searched", read_part: "Read" };
+  fetch_url: "Fetched", run_code: "Ran", search_page: "Searched", read_part: "Read",
+  convert_units: "Converted", date_calc: "Worked out", count_text: "Counted", web_search: "Searched the web for",
+  wikipedia: "Looked up", weather: "Checked the weather in" };
 function stepHtml(s) {
   const a = s.arguments || {};
-  let what = a.expression || a.path || a.url || (a.language ? a.language + " code" : "") || "";
+  let what = a.expression || a.path || a.url || (a.language ? a.language + " code" : "") || a.query || a.topic || a.place || "";
+  if (s.name === "convert_units") what = (a.value || "") + (a.from ? " " + a.from : "") + " to " + (a.to || "");
+  if (s.name === "date_calc") what = [a.date, a.add ? "+ " + a.add : "", a.until ? "to " + a.until : ""].filter(Boolean).join(" ") || "today";
+  if (s.name === "count_text") what = (a.find ? "\u201c" + a.find + "\u201d in " : "") + "\u201c" + String(a.text || "").slice(0, 40) + (String(a.text || "").length > 40 ? "\u2026" : "") + "\u201d";
   // page ids (p1) mean little to a reader: name the page from the result
   const src = ((s.result || "").match(/^(?:Page|Parts of page|No part of page) \S+ \((.*?)\)/) || [])[1];
   if (s.name === "search_page") what = (src || "page " + (a.page || "")) + " for \u201c" + (a.words || a.query || "") + "\u201d";

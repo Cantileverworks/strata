@@ -62,7 +62,7 @@ struct Opts {
     prompt_tokens: int = 512;  // bench
     port: int = 11435;         // serve
     origins: string;           // serve: browser origins allowed besides local pages
-    tools: string = "default"; // built-in tools: default (calc,time,files), all, none, or a list
+    tools: string = "default"; // built-in tools: default (calc,time,text,files), all, none, or a list
     tools_dir: string;         // folders the file and code tools work in (the current one by default)
     rest: []string;
 }
@@ -146,8 +146,8 @@ fn usage() {
     io.println("  --prompt-tokens N     bench prompt length (512)");
     io.println("  -p, --port N          serve: port (11435; Ollama itself uses 11434)");
     io.println("  --origins LIST        serve: browser origins allowed besides local pages, comma-separated (* = any)");
-    io.println("  --tools LIST          built-in tools for chat and serve: calc, time, files, web, code;");
-    io.println("                        default = calc,time,files; all; none");
+    io.println("  --tools LIST          built-in tools for chat and serve: calc, time, text, files, web, code;");
+    io.println("                        default = calc,time,text,files; all; none");
     io.println("  --tools-dir DIRS      folders the files and code tools may use (the current folder)");
     io.println("  -v, --verbose         timings and memory after each answer");
 }
@@ -356,6 +356,7 @@ fn generate_tools(e: *Engine, s: *Sampler, n_max: int, st: *Stats): string {
         if (at >= 0 && safe > at) { safe = at; }
         let h = call_hold(text);
         if (safe > h) { safe = h; }
+        safe = char_floor(text, safe);
         if (safe > st.shown) {
             io.print(text.substring(st.shown, safe - st.shown));
             io.flush();
@@ -367,6 +368,16 @@ fn generate_tools(e: *Engine, s: *Sampler, n_max: int, st: *Stats): string {
     st.gen_ms += st_now_ms() - t0;
     st.gen_tok += n;
     return text;
+}
+
+// The largest i' <= i that starts a character (or is the end): text cut there
+// is valid UTF-8.
+fn char_floor(s: string, i0: int): int {
+    let i = i0;
+    if (i >= len(s)) { return len(s); }
+    if (i < 0) { return 0; }
+    while (i > 0 && ((int)s[i] & 0xC0) == 0x80) { i--; }
+    return i;
 }
 
 // How much of a reply being written can be shown while tools are on. Models
@@ -1482,6 +1493,7 @@ fn complete(srv: *Server, text: string, g: *Gen, kind: int, name: string, id: st
             let h = call_hold(all);
             if (safe > h) { safe = h; }
         }
+        safe = char_floor(all, safe);   // never half a character: the chunk must be valid UTF-8
         if (streaming && safe > emitted) {
             if (!api.send(st, chunk_for(kind, name, id, all.substring(emitted, safe - emitted), first))) {
                 out.reason = "disconnected";
