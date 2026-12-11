@@ -1,0 +1,29 @@
+#include <std/io>
+#include <std/time>
+#include <std/file>
+#include "../src/native/strata_native.h"
+#include "../src/gguf.nxa"
+#include "../src/tokenizer.nxa"
+
+// usage: tok_test <model.gguf> <lines.txt>   -> one line per input: count<TAB>ids
+fn main(args: []string): int {
+    let g = gguf.open(args[1])?;
+    let t0 = time.now_ms();
+    let tk = tokenizer.load(&g)?;
+    io.eprintln(f"tokenizer loaded in {time.now_ms() - t0:.1} ms, {len(tk.vocab)} tokens, {len(tk.specials)} specials, {len(tk.stops)} stop tokens");
+    let text = file.read(args[2]);
+    let lines = text.split("\n");
+    for (line in lines) {
+        if (len(line) == 0) { continue; }
+        let s = line.replace("\\n", "\n").replace("\\t", "\t").replace("\\r", "\r");
+        let ids = tokenizer.encode(&tk, s, true);
+        let back = tokenizer.decode(&tk, ids);
+        let rt = "ok";
+        if (back != s) { rt = "ROUNDTRIP-FAIL"; }
+        let strs: []string;
+        for (id in ids) { strs.push("" + id); }
+        let joined = strs.join(",");
+        io.println(f"{len(ids)}\t{rt}\t{joined}");
+    }
+    return 0;
+}

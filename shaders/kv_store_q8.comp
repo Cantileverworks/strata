@@ -1,0 +1,52 @@
+#version 450
+// Writes K and V rows (f32) for n_tok tokens into q8_0 pages of the KV pool:
+// int8 values with one f16 scale per 32, about 53% of f16. Page layout (one layer,
+// in u32 words, D = kv_dim): K values ps*D/4, V values ps*D/4, K scales ps*D/64,
+// V scales ps*D/64. Each thread quantizes 64 values (two blocks) of K and of V.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer K { float k[]; };
+layout(std430, binding = 1) readonly buffer V { float v[]; };
+layout(std430, binding = 2) buffer Pool { uint pool[]; };
+layout(std430, binding = 3) readonly buffer Tab { int tab[]; };
+layout(push_constant) uniform PC { uint k_off; uint v_off; uint pos0; uint n_tok; uint page_size; uint kv_dim; uint tab_off; } pc;
+
+void quant64(uint src, bool is_v, uint qbase, uint sbase) {
+    float d2[2];
+    for (uint b = 0u; b < 2u; b++) {
+        float amax = 0.0;
+        for (uint i = 0u; i < 32u; i++) {
+            float x = is_v ? v[src + b * 32u + i] : k[src + b * 32u + i];
+            amax = max(amax, abs(x));
+        }
+        float d = amax / 127.0;
+        float id = d > 0.0 ? 1.0 / d : 0.0;
+        for (uint w = 0u; w < 8u; w++) {
+            uint packed = 0u;
+            for (uint e = 0u; e < 4u; e++) {
+                float x = is_v ? v[src + b * 32u + w * 4u + e] : k[src + b * 32u + w * 4u + e];
+                int q = clamp(int(round(x * id)), -127, 127);
+                packed |= (uint(q) & 0xFFu) << (8u * e);
+            }
+            pool[qbase + b * 8u + w] = packed;
+        }
+        d2[b] = d;
+    }
+    pool[sbase] = packHalf2x16(vec2(d2[0], d2[1]));
+}
+
+void main() {
+    uint g = gl_GlobalInvocationID.x;            // 64-value group within the row
+    uint t = gl_WorkGroupID.y;
+    uint D = pc.kv_dim;
+    if (g >= D / 64u) return;
+    uint p = pc.pos0 + t;
+    uint ps = pc.page_size;
+    uint page = p / ps, s = p % ps;
+    uint slot = uint(tab[pc.tab_off + page]);
+    uint page_u32 = ps * D / 2u + ps * D / 32u;
+    uint base = slot * page_u32;
+    uint row_q = s * (D / 4u) + g * 16u;
+    uint row_s = s * (D / 64u) + g;
+    quant64(pc.k_off + t * D + g * 64u, false, base + row_q, base + ps * D / 2u + row_s);
+    quant64(pc.v_off + t * D + g * 64u, true, base + ps * D / 4u + row_q, base + ps * D / 2u + ps * D / 64u + row_s);
+}

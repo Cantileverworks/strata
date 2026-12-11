@@ -1,0 +1,53 @@
+#include <std/io>
+#include "../src/native/strata_native.h"
+#include "../src/gguf.nxa"
+#include "../src/kvcache.nxa"
+#include "../src/model.nxa"
+
+// Runs only the decode matmuls of a real model, to measure weight streaming speed.
+fn pass(m: *Model, x: *float32, y: *float32): long {
+    let bytes: long = 0;
+    let dim = (long)m.dim;
+    let qdim = (long)m.n_heads * m.head_dim;
+    let kvdim = (long)m.n_kv * m.head_dim;
+    let ffn = (long)m.ffn;
+    for (l, m.n_layers) {
+        let L = &m.layers[l];
+        st_matmul(L.wq, L.tq, qdim, dim, x, y, 1);
+        st_matmul(L.wk, L.tk, kvdim, dim, x, y, 1);
+        st_matmul(L.wv, L.tv, kvdim, dim, x, y, 1);
+        st_matmul(L.wo, L.to, dim, qdim, x, y, 1);
+        st_matmul(L.w_gate, L.tg, ffn, dim, x, y, 1);
+        st_matmul(L.w_up, L.tu, ffn, dim, x, y, 1);
+        st_matmul(L.w_down, L.td, dim, ffn, x, y, 1);
+        bytes += st_row_bytes(L.tq, dim) * qdim + st_row_bytes(L.tk, dim) * kvdim * 2 + st_row_bytes(L.to, qdim) * dim;
+        bytes += st_row_bytes(L.tg, dim) * ffn * 2 + st_row_bytes(L.td, ffn) * dim;
+    }
+    st_matmul(m.output, m.t_out, (long)m.vocab, dim, x, y, 1);
+    bytes += st_row_bytes(m.t_out, dim) * (long)m.vocab;
+    return bytes;
+}
+
+fn main(args: []string): int {
+    st_threads_init(io.parse_int(args[2])?);
+    let g = gguf.open(args[1])?;
+    if (len(args) > 3 && args[3] == "private") {
+        let tc: float = st_now_ms();
+        gguf.make_private(&g);
+        let tcopy: float = st_now_ms() - tc;
+        io.println(f"copied to private memory in {tcopy:.0} ms");
+    }
+    let m = model.load(&g)?;
+    if (len(args) > 3 && args[3] == "repack") { model.cpu_repack(&m); }
+    let x: *float32 = st_alloc_f32(32768);
+    let y: *float32 = st_alloc_f32(200000);
+    for (i, 32768) { x[i] = (float32)0.01; }
+    pass(&m, x, y);
+    let t0: float = st_now_ms();
+    let bytes: long = 0;
+    for (r, 5) { bytes += pass(&m, x, y); }
+    let ms: float = st_now_ms() - t0;
+    let gbs = (float)bytes / (ms / 1000.0) / 1000000000.0;
+    io.println(f"threads {st_threads_count()}: {ms / 5.0:.1} ms per pass, {gbs:.1} GB/s ({(float)bytes / 5.0 / 1000000000.0:.2} GB per pass)");
+    return 0;
+}

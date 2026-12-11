@@ -1,0 +1,49 @@
+<|im_start|>system
+You are a helpful assistant.<|im_end|>
+<|im_start|>user
+Summarize what this code does in two sentences:
+
+// Strata's tiered, paged KV cache: the model's memory of a conversation.
+//
+// Ollama-style engines reserve the whole context window's KV up front, in one
+// precision, in VRAM. Strata keeps it in strata instead:
+//
+//   hot   the most recent `hot_window` tokens, at full KV precision (f16)
+//   cold  older pages, re-quantized (q8_0 by default: about half the bytes)
+//   disk  a saved session's pages, mapped straight from the .skv file; the OS
+//         pages them in when attention reads them and can drop them under
+//         memory pressure, so a long history costs no private RAM
+//
+// Pages are allocated as the conversation grows, never up front. A page is
+// `page_size` token slots for one layer (K rows then V rows), and every layer
+// shares the same page boundaries and page type.
+//
+// Context shift drops whole pages after the kept prefix and re-rotates the rest,
+// so nothing is copied.
+
+#include "native/strata_native.h"
+
+let const T_F32: int = 0;
+let const T_F16: int = 1;
+let const T_Q4_0: int = 2;
+let const T_Q8_0: int = 8;
+
+struct Config {
+    page_size: int = 64;
+    hot_type: int = 1;       // T_F16
+    cold_type: int = 8;      // T_Q8_0; set equal to hot_type to disable compression
+    hot_window: int = 512;   // tokens kept hot, counted back from the newest
+    max_ctx: int = 8192;
+    keep: int = 0;           // tokens a context shift never drops (system prompt)
+}
+
+struct KvCache {
+    cfg: Config;
+    n_layers: int;
+    n_kv_heads: int;
+    head_dim: int;
+    kv_dim: int;
+    pages: [][]*unsigned char;   // [layer][page]
+    page_type: []int;
+    page_owned<|im_end|>
+<|im_start|>assistant

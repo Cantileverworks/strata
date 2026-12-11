@@ -1,0 +1,22 @@
+#version 450
+// Combines the per-split partial attention outputs of attn.comp:
+// o = sum_s acc_s * exp(m_s - M) / sum_s l_s * exp(m_s - M).
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer Part { float part[]; };
+layout(std430, binding = 1) buffer O { float o[]; };
+layout(push_constant) uniform PC { uint o_off; uint n_heads; uint head_dim; uint n_split; } pc;
+void main() {
+    uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
+    uint hd = pc.head_dim, stride = hd + 2u;
+    uint base = (t * pc.n_heads + h) * pc.n_split * stride;
+    float M = -1e30;
+    for (uint s = 0u; s < pc.n_split; s++) M = max(M, part[base + s * stride + hd]);
+    float L = 0.0;
+    for (uint s = 0u; s < pc.n_split; s++) L += part[base + s * stride + hd + 1u] * exp(part[base + s * stride + hd] - M);
+    float inv = 1.0 / L;
+    for (uint d = tid; d < hd; d += 128u) {
+        float acc = 0.0;
+        for (uint s = 0u; s < pc.n_split; s++) acc += part[base + s * stride + d] * exp(part[base + s * stride + hd] - M);
+        o[pc.o_off + (t * pc.n_heads + h) * hd + d] = acc * inv;
+    }
+}

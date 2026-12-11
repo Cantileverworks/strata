@@ -1,0 +1,644 @@
+// strata: run large language models locally, fast on big GPUs and small ones,
+// with chat history kept in tiers (hot f16, cold q8_0, on disk) instead of VRAM.
+//
+//   strata run <model> "prompt"        one answer
+//   strata chat <model> [--session s]  a conversation, resumable
+//   strata bench <model>               prompt and generation speed
+//   strata info <model>                what a model is and how it would load
+//   strata list                        models (Ollama's) and saved sessions
+//
+// <model> is a .gguf path or an Ollama model name (qwen2.5-coder:7b).
+
+#include <std/io>
+#include <std/file>
+#include <std/os>
+#include <std/json>
+#include <std/term>
+#include <std/time>
+#include "native/strata_native.h"
+#include "native/strata_vk.h"
+#include "gguf.nxa"
+#include "tokenizer.nxa"
+#include "kvcache.nxa"
+#include "model.nxa"
+#include "sampler.nxa"
+#include "chat.nxa"
+#include "registry.nxa"
+
+let const VERSION: string = "0.1.0";
+
+struct Opts {
+    cmd: string;
+    model: string;
+    prompt: string;
+    n_predict: int = -1;
+    temp: float = 0.8;
+    top_k: int = 40;
+    top_p: float = 0.9;
+    min_p: float = 0.0;
+    repeat_penalty: float = 1.1;
+    repeat_last_n: int = 64;
+    seed: long = 0;
+    ctx: int = 4096;
+    threads: int = 0;
+    gpu_layers: int = -1;      // -1: all that fit, 0: CPU only
+    vram_reserve: int = 256;   // MiB left free for the desktop and other programs
+    batch: int = 256;
+    kv_hot: string = "f16";
+    kv_cold: string = "q8_0";
+    hot_window: int = 512;
+    gpu_kv: string = "auto";   // GPU copy of the context: auto, f16, q8_0
+    system: string;
+    template: string;
+    raw: bool;
+    session: string;
+    verbose: bool;
+    prompt_tokens: int = 512;  // bench
+    rest: []string;
+}
+
+struct Engine {
+    ref: ModelRef;
+    g: Gguf;
+    tk: Tokenizer;
+    m: Model;
+    kv: KvCache;
+    tp: Template;
+    load_ms: float;
+}
+
+struct Message {
+    role: string;
+    content: string;
+}
+
+struct Stats {
+    prompt_tok: int;
+    prompt_ms: float;
+    gen_tok: int;
+    gen_ms: float;
+}
+
+fn usage() {
+    io.println(f"strata {VERSION}: local LLMs, GPU or CPU, with tiered chat memory");
+    io.println("");
+    io.println("usage:");
+    io.println("  strata run <model> [prompt]       answer one prompt (stdin when none is given)");
+    io.println("  strata chat <model> [--session s] chat; with a session the conversation and its");
+    io.println("                                    KV cache are saved and resumed instantly");
+    io.println("  strata bench <model>              measure prompt and generation speed");
+    io.println("  strata info <model>               model details and how it would load here");
+    io.println("  strata list                       models Ollama has, and saved sessions");
+    io.println("  strata sessions [rm <name>]       saved sessions");
+    io.println("");
+    io.println("<model> is a .gguf file or an Ollama model name, e.g. qwen2.5-coder:7b");
+    io.println("");
+    io.println("options:");
+    io.println("  -n, --predict N       tokens to generate (default: until the model stops)");
+    io.println("  --temp T              temperature (0.8; 0 = greedy)");
+    io.println("  --top-k K  --top-p P  --min-p P  --repeat-penalty R  --repeat-last-n N  --seed S");
+    io.println("  -c, --ctx N           context length in tokens (4096)");
+    io.println("  --system TEXT         system prompt");
+    io.println("  --template NAME       chat format: chatml, llama3, llama2, mistral, phi3, raw");
+    io.println("  --raw                 no chat format: the prompt goes in as is");
+    io.println("  -s, --session NAME    chat session to resume / save");
+    io.println("  -ngl, --gpu-layers N  layers on the GPU (-1 all that fit, 0 CPU only)");
+    io.println("  --vram-reserve MB     VRAM to leave free (256)");
+    io.println("  -t, --threads N       CPU threads (physical cores)");
+    io.println("  --kv-hot T --kv-cold T  KV precision of recent / older tokens: f16, q8_0, q4_0");
+    io.println("  --hot-window N        recent tokens kept hot (512)");
+    io.println("  --gpu-kv T            context copy in VRAM: auto (f16 if the model fits, else q8_0), f16, q8_0");
+    io.println("  --batch N             prompt tokens per batch (256)");
+    io.println("  --prompt-tokens N     bench prompt length (512)");
+    io.println("  -v, --verbose         timings and memory after each answer");
+}
+
+fn parse_args(args: []string): Result[Opts] {
+    let o = Opts {};
+    let i = 1;
+    while (i < len(args)) {
+        let a = args[i];
+        let has_val = i + 1 < len(args);
+        let v = "";
+        if (has_val) { v = args[i + 1]; }
+        let took = true;
+        if (a == "-n" || a == "--predict" || a == "--num-predict") { o.n_predict = io.to_int(v); }
+        else if (a == "--temp" || a == "--temperature") { o.temp = io.to_float(v); }
+        else if (a == "--top-k") { o.top_k = io.to_int(v); }
+        else if (a == "--top-p") { o.top_p = io.to_float(v); }
+        else if (a == "--min-p") { o.min_p = io.to_float(v); }
+        else if (a == "--repeat-penalty") { o.repeat_penalty = io.to_float(v); }
+        else if (a == "--repeat-last-n") { o.repeat_last_n = io.to_int(v); }
+        else if (a == "--seed") { o.seed = (long)io.to_int(v); }
+        else if (a == "-c" || a == "--ctx") { o.ctx = io.to_int(v); }
+        else if (a == "-t" || a == "--threads") { o.threads = io.to_int(v); }
+        else if (a == "-ngl" || a == "--gpu-layers") { o.gpu_layers = io.to_int(v); }
+        else if (a == "--vram-reserve") { o.vram_reserve = io.to_int(v); }
+        else if (a == "--batch") { o.batch = io.to_int(v); }
+        else if (a == "--kv-hot") { o.kv_hot = v; }
+        else if (a == "--kv-cold") { o.kv_cold = v; }
+        else if (a == "--hot-window") { o.hot_window = io.to_int(v); }
+        else if (a == "--gpu-kv") { o.gpu_kv = v; }
+        else if (a == "--system") { o.system = v; }
+        else if (a == "--template") { o.template = v; }
+        else if (a == "-s" || a == "--session") { o.session = v; }
+        else if (a == "--prompt-tokens") { o.prompt_tokens = io.to_int(v); }
+        else { took = false; }
+        if (took) {
+            if (!has_val) { return err("option " + a + " needs a value"); }
+            i += 2;
+            continue;
+        }
+        if (a == "--raw") { o.raw = true; }
+        else if (a == "--cpu") { o.gpu_layers = 0; }
+        else if (a == "-v" || a == "--verbose") { o.verbose = true; }
+        else if (a == "-h" || a == "--help") { o.cmd = "help"; }
+        else if (a.starts_with("-") && len(a) > 1) { return err("unknown option " + a); }
+        else { o.rest.push(a); }
+        i++;
+    }
+    if (o.cmd == "") {
+        if (len(o.rest) > 0) { o.cmd = o.rest[0]; }
+        else { o.cmd = "help"; }
+    }
+    if (len(o.rest) > 1) { o.model = o.rest[1]; }
+    if (len(o.rest) > 2) {
+        let p = "";
+        for (k, len(o.rest) - 2) {
+            if (k > 0) { p += " "; }
+            p += o.rest[k + 2];
+        }
+        o.prompt = p;
+    }
+    if (o.ctx < 256) { o.ctx = 256; }
+    return ok(o);
+}
+
+fn mib(b: long): string {
+    let v = (float)b / 1048576.0;
+    if (v >= 10240.0) { let gv = v / 1024.0; return f"{gv:.1} GiB"; }
+    return f"{v:.0} MiB";
+}
+
+fn kv_type(name: string): Result[int] {
+    if (name == "f16") { return ok(1); }
+    if (name == "f32") { return ok(0); }
+    if (name == "q8_0" || name == "q8") { return ok(8); }
+    if (name == "q4_0" || name == "q4") { return ok(2); }
+    return err("unknown KV type '" + name + "' (f16, q8_0, q4_0, f32)");
+}
+
+fn gpu_kv_type(name: string): Result[int] {
+    if (name == "auto") { return ok(0); }
+    if (name == "f16") { return ok(1); }
+    if (name == "q8_0" || name == "q8") { return ok(8); }
+    return err("unknown --gpu-kv '" + name + "' (auto, f16, q8_0)");
+}
+
+fn load_engine(o: *Opts): Result[Engine] {
+    if (o.model == "") { return err("no model given (a .gguf path or an Ollama model name)"); }
+    let t0: float = st_now_ms();
+    st_threads_init(o.threads);
+    let ref = registry.resolve(o.model)?;
+    let g = gguf.open(ref.path)?;
+    let tk = tokenizer.load(&g)?;
+    let m = model.load(&g)?;
+    m.batch = o.batch;
+    let cfg = kvcache.Config {};
+    cfg.max_ctx = o.ctx;
+    cfg.hot_type = kv_type(o.kv_hot)?;
+    cfg.cold_type = kv_type(o.kv_cold)?;
+    cfg.hot_window = o.hot_window;
+    if (o.ctx > m.ctx_train) {
+        io.eprintln(term.dim(f"note: context {o.ctx} is past what the model was trained on ({m.ctx_train})"));
+    }
+    if (o.gpu_layers != 0) {
+        let gkv = gpu_kv_type(o.gpu_kv)?;
+        let r = model.gpu_init(&m, cfg.max_ctx, cfg.page_size, o.gpu_layers, o.vram_reserve, gkv);
+        if (!r.ok()) { io.eprintln(term.dim("GPU: " + r.error() + "; running on the CPU")); }
+    }
+    model.cpu_repack(&m);
+    let kv = kvcache.create(m.n_layers, m.n_kv, m.head_dim, cfg);
+    let tp = chat.detect(&g);
+    if (o.template != "") { tp = chat.by_name(o.template)?; }
+    if (o.raw) { tp = chat.by_name("raw")?; }
+    let e = Engine { ref: ref, g: g, tk: tk, m: m, kv: kv, tp: tp };
+    e.load_ms = st_now_ms() - t0;
+    return ok(e);
+}
+
+fn device_line(e: *Engine): string {
+    let m = &e.m;
+    let cpu = f"{st_threads_count()} CPU threads";
+    if (m.n_gpu == 0) { return "CPU, " + cpu; }
+    let head = "";
+    if (m.g_head) { head = " + output"; }
+    let gpu = model.gpu_name();
+    let kvn = "f16";
+    if (m.g_kv_type == 8) { kvn = "q8_0"; }
+    if (m.n_gpu == m.n_layers) { return f"{gpu}: all {m.n_layers} layers{head}, {mib(m.g_bytes)} VRAM (context {kvn})"; }
+    return f"{gpu}: {m.n_gpu}/{m.n_layers} layers, {mib(m.g_bytes)} VRAM (context {kvn}); the rest on {cpu}";
+}
+
+// Feeds text into the conversation. Returns tokens fed, or -1 when the context is full.
+fn feed(e: *Engine, text: string, st: *Stats, progress: bool): int {
+    let toks = tokenizer.encode(&e.tk, text, true);
+    if (e.kv.n == 0 && e.tk.add_bos && e.tk.bos >= 0) {
+        let with_bos: []int;
+        with_bos.push(e.tk.bos);
+        for (t in toks) { with_bos.push(t); }
+        toks = with_bos;
+    }
+    if (len(toks) == 0) { return 0; }
+    if (len(toks) >= e.kv.cfg.max_ctx) { return -1; }
+    let t0: float = st_now_ms();
+    if (!model.eval(&e.m, &e.kv, toks, progress)) { return -1; }
+    if (progress) { st_progress_clear(); }
+    st.prompt_ms += st_now_ms() - t0;
+    st.prompt_tok += len(toks);
+    return len(toks);
+}
+
+// Samples until a stop token, n_max tokens, or a full context. The text streams to
+// stdout when echo is set.
+fn generate(e: *Engine, s: *Sampler, n_max: int, echo: bool, st: *Stats): string {
+    let d = tokenizer.Detok {};
+    let text = "";
+    let n = 0;
+    let t0: float = st_now_ms();
+    while (n_max < 0 || n < n_max) {
+        let id = sampler.sample(s, e.m.logits, e.m.vocab, &e.kv.tokens);
+        if (tokenizer.is_stop(&e.tk, id)) { break; }
+        let piece = tokenizer.detok_push(&e.tk, &d, id);
+        text += piece;
+        if (echo) { io.print(piece); io.flush(); }
+        n++;
+        let one = [id];
+        if (!model.eval(&e.m, &e.kv, one, false)) { break; }
+    }
+    st.gen_ms += st_now_ms() - t0;
+    st.gen_tok += n;
+    return text;
+}
+
+fn make_sampler(o: *Opts): Sampler {
+    let c = sampler.Config {};
+    c.temperature = o.temp;
+    c.top_k = o.top_k;
+    c.top_p = o.top_p;
+    c.min_p = o.min_p;
+    c.repeat_penalty = o.repeat_penalty;
+    c.repeat_last_n = o.repeat_last_n;
+    c.seed = o.seed;
+    return sampler.create(c);
+}
+
+fn stats_line(e: *Engine, st: *Stats): string {
+    let pps = 0.0;
+    if (st.prompt_ms > 0.0) { pps = (float)st.prompt_tok * 1000.0 / st.prompt_ms; }
+    let gps = 0.0;
+    if (st.gen_ms > 0.0) { gps = (float)st.gen_tok * 1000.0 / st.gen_ms; }
+    let u = kvcache.usage(&e.kv);
+    let line = f"prompt {st.prompt_tok} tok {pps:.1} tok/s | gen {st.gen_tok} tok {gps:.1} tok/s | ctx {e.kv.n}/{e.kv.cfg.max_ctx}";
+    line += " | chat memory: " + mib(u.hot_bytes) + " hot, " + mib(u.cold_bytes) + " cold";
+    if (u.disk_bytes > 0) { line += ", " + mib(u.disk_bytes) + " on disk"; }
+    return line;
+}
+
+fn read_stdin(): string {
+    let s = "";
+    while (true) {
+        let line = io.readln();
+        if (io.eof()) { break; }
+        if (s != "") { s += "\n"; }
+        s += line;
+    }
+    return s;
+}
+
+fn cmd_run(o: *Opts): Result[void] {
+    let e = load_engine(o)?;
+    if (o.verbose) { io.eprintln(term.dim(f"{e.m.name} ({e.ref.name}) on {device_line(&e)}, loaded in {e.load_ms:.0} ms")); }
+    let prompt = o.prompt;
+    if (prompt == "" || prompt == "-") { prompt = read_stdin(); }
+    if (prompt == "") { return err("no prompt"); }
+    let text = chat.user_turn(&e.tp, o.system, prompt, true);
+    let st = Stats {};
+    let s = make_sampler(o);
+    if (feed(&e, text, &st, true) < 0) { return err("the prompt does not fit the context (--ctx)"); }
+    let n_max = o.n_predict;
+    generate(&e, &s, n_max, true, &st);
+    io.println("");
+    if (o.verbose) { io.eprintln(term.dim(stats_line(&e, &st))); }
+    return ok();
+}
+
+// ---- sessions ----
+
+fn sessions_dir(): string {
+    let d = file.join(registry.strata_dir(), "sessions");
+    if (file.isdir(d) == 0) { file.mkdir(d); }
+    return d;
+}
+
+fn save_session(e: *Engine, name: string, system: string, keep: int, msgs: []Message, pending_end: bool): Result[void] {
+    let dir = sessions_dir();
+    let skv = file.join(dir, name + ".skv");
+    kvcache.save(&e.kv, skv, e.m.id)?;
+    let j = json.object();
+    j.set("model", json.string(e.ref.name));
+    j.set("model_id", json.string(e.m.id));
+    j.set("system", json.string(system));
+    j.set("keep", json.int(keep));
+    j.set("pending_end", json.bool(pending_end));
+    j.set("updated", json.int(time.unix()));
+    let arr = json.array();
+    for (msg in msgs) {
+        let mj = json.object();
+        mj.set("role", json.string(msg.role));
+        mj.set("content", json.string(msg.content));
+        arr.push(mj);
+    }
+    j.set("messages", arr);
+    let meta = file.join(dir, name + ".json");
+    let tmp = meta + ".tmp";
+    if (file.write(tmp, json.stringify(j, 1)) == 0) { return err("cannot write " + tmp); }
+    if (st_file_rename(tmp, meta) == 0) { return err("cannot replace " + meta); }
+    return ok();
+}
+
+fn cmd_chat(o: *Opts): Result[void] {
+    let e = load_engine(o)?;
+    io.eprintln(term.dim(f"{e.m.name} on {device_line(&e)} | format {e.tp.name} | loaded in {e.load_ms:.0} ms"));
+    let s = make_sampler(o);
+    let msgs: []Message;
+    let system = o.system;
+    let pending_end = false;
+    let keep = 0;
+    if (o.session != "") {
+        let dir = sessions_dir();
+        let skv = file.join(dir, o.session + ".skv");
+        let meta = file.join(dir, o.session + ".json");
+        if (file.isfile(skv) == 1 && file.isfile(meta) == 1) {
+            let t0: float = st_now_ms();
+            let r = kvcache.load(&e.kv, skv, e.m.id);
+            if (!r.ok()) { return err(f"cannot resume session '{o.session}': {r.error()}"); }
+            let j: Json = json.parse(file.read(meta));
+            if (j.ok()) {
+                system = j.get("system").as_string();
+                keep = j.get("keep").as_int();
+                pending_end = j.get("pending_end").as_bool();
+                let arr = j.get("messages");
+                for (i, arr.len()) {
+                    msgs.push(Message { role: arr.get(i).get("role").as_string(), content: arr.get(i).get("content").as_string() });
+                }
+            }
+            e.kv.cfg.keep = keep;
+            let ms: float = st_now_ms() - t0;
+            let u = kvcache.usage(&e.kv);
+            io.eprintln(term.dim(f"resumed session '{o.session}': {len(msgs)} messages, {e.kv.n} tokens of context in {ms:.0} ms ({mib(u.disk_bytes)} mapped from disk, nothing recomputed)"));
+            if (len(msgs) >= 2) {
+                let last = msgs[len(msgs) - 1];
+                let prev = msgs[len(msgs) - 2];
+                io.println(term.bold(">>> ") + prev.content);
+                io.println(last.content);
+            }
+        } else {
+            io.eprintln(term.dim(f"new session '{o.session}' (saved in {dir})"));
+        }
+    }
+    io.eprintln(term.dim("/bye to leave, /help for commands"));
+    while (true) {
+        io.print(term.bold(">>> "));
+        io.flush();
+        let line = io.readln();
+        if (io.eof()) { io.println(""); break; }
+        let msg = line.trim();
+        if (msg == "") { continue; }
+        // multi-line input between """ markers
+        if (msg == "\"\"\"") {
+            let buf = "";
+            while (true) {
+                let l2 = io.readln();
+                if (io.eof() || l2.trim() == "\"\"\"") { break; }
+                if (buf != "") { buf += "\n"; }
+                buf += l2;
+            }
+            msg = buf;
+        } else if (msg.starts_with("/")) {
+            if (msg == "/bye" || msg == "/exit" || msg == "/quit") { break; }
+            if (msg == "/help") {
+                io.println("  /bye           leave (a session is saved after every answer)");
+                io.println("  /reset         forget the conversation");
+                io.println("  /stats         context and chat memory in use");
+                io.println("  /history       the conversation so far");
+                io.println("  /system TEXT   set the system prompt (before the first message)");
+                io.println("  \"\"\"            start and end a multi-line message");
+                continue;
+            }
+            if (msg == "/reset") {
+                kvcache.clear(&e.kv);
+                msgs.clear();
+                pending_end = false;
+                keep = 0;
+                e.kv.cfg.keep = 0;
+                io.println(term.dim("conversation cleared"));
+                continue;
+            }
+            if (msg == "/stats") {
+                let u = kvcache.usage(&e.kv);
+                io.println(f"  context      {e.kv.n} / {e.kv.cfg.max_ctx} tokens, {e.kv.shifts} shifts");
+                io.println(f"  chat memory  hot {mib(u.hot_bytes)} ({u.hot_pages} pages), cold {mib(u.cold_bytes)} ({u.cold_pages}), disk {mib(u.disk_bytes)} ({u.disk_pages})");
+                let flat = kvcache.flat_f16_bytes(&e.kv);
+                io.println(f"  compare      {mib(flat)} for a cache preallocated at f16 for the whole context");
+                io.println(f"  device       {device_line(&e)}");
+                continue;
+            }
+            if (msg == "/history") {
+                for (m2 in msgs) { io.println(term.bold(m2.role + ": ") + m2.content); }
+                continue;
+            }
+            if (msg.starts_with("/system ")) {
+                if (e.kv.n > 0) { io.println(term.dim("the system prompt can only change before the first message (/reset first)")); continue; }
+                system = msg.substring(8, len(msg) - 8);
+                io.println(term.dim("system prompt set"));
+                continue;
+            }
+            io.println(term.dim("unknown command; /help lists them"));
+            continue;
+        }
+        let first = e.kv.n == 0;
+        let text = chat.user_turn(&e.tp, system, msg, first);
+        if (pending_end) { text = chat.end_turn(&e.tp) + text; }
+        let st = Stats {};
+        let fed = feed(&e, text, &st, true);
+        if (fed < 0) { io.println(term.dim("that message does not fit the context (--ctx)")); continue; }
+        if (first) {
+            // the first exchange (system prompt included) survives context shifts
+            keep = e.kv.n;
+            if (keep > e.kv.cfg.max_ctx / 4) { keep = e.kv.cfg.max_ctx / 4; }
+            e.kv.cfg.keep = keep;
+        }
+        let reply = generate(&e, &s, o.n_predict, true, &st);
+        io.println("");
+        pending_end = true;
+        msgs.push(Message { role: "user", content: msg });
+        msgs.push(Message { role: "assistant", content: reply });
+        if (o.verbose) { io.eprintln(term.dim(stats_line(&e, &st))); }
+        if (o.session != "") {
+            let r = save_session(&e, o.session, system, keep, msgs, pending_end);
+            if (!r.ok()) { io.eprintln(term.dim("could not save the session: " + r.error())); }
+        }
+    }
+    return ok();
+}
+
+fn cmd_bench(o: *Opts): Result[void] {
+    let e = load_engine(o)?;
+    io.println(f"{e.m.name}: {e.m.n_layers} layers, dim {e.m.dim}, {mib(e.ref.size)}");
+    io.println(f"device: {device_line(&e)} (loaded in {e.load_ms:.0} ms)");
+    // a prompt of about prompt_tokens tokens
+    let base = "The quick brown fox jumps over the lazy dog while the five boxing wizards jump quickly. ";
+    let text = "";
+    let toks: []int;
+    while (len(toks) < o.prompt_tokens) {
+        text += base;
+        toks = tokenizer.encode(&e.tk, text, false);
+    }
+    while (len(toks) > o.prompt_tokens) { toks.pop(); }
+    let n_gen = o.n_predict;
+    if (n_gen < 0) { n_gen = 128; }
+    if (len(toks) + n_gen >= e.kv.cfg.max_ctx) { return err("prompt + generation do not fit --ctx"); }
+    let runs = 2;
+    for (r, runs) {
+        kvcache.clear(&e.kv);
+        let t0: float = st_now_ms();
+        model.eval(&e.m, &e.kv, toks, false);
+        let pm: float = st_now_ms() - t0;
+        let t1: float = st_now_ms();
+        for (i, n_gen) {
+            let id = st_argmax(e.m.logits, e.m.vocab);
+            let one = [id];
+            model.eval(&e.m, &e.kv, one, false);
+        }
+        let gm: float = st_now_ms() - t1;
+        let pps = (float)len(toks) * 1000.0 / pm;
+        let gps = (float)n_gen * 1000.0 / gm;
+        let label = "warm-up";
+        if (r > 0) { label = "result "; }
+        io.println(f"{label}  prompt {len(toks)} tok: {pps:.1} tok/s   generation {n_gen} tok: {gps:.2} tok/s");
+    }
+    let u = kvcache.usage(&e.kv);
+    io.println(f"chat memory after {e.kv.n} tokens: hot {mib(u.hot_bytes)}, cold {mib(u.cold_bytes)} (a cache preallocated at f16 for --ctx {e.kv.cfg.max_ctx}: {mib(kvcache.flat_f16_bytes(&e.kv))})");
+    return ok();
+}
+
+fn cmd_info(o: *Opts): Result[void] {
+    if (o.model == "") { return err("no model given"); }
+    let ref = registry.resolve(o.model)?;
+    let g = gguf.open(ref.path)?;
+    let m = model.load(&g)?;
+    let tp = chat.detect(&g);
+    io.println(f"{m.name}");
+    io.println(f"  file          {ref.path}");
+    io.println(f"  size          {mib(ref.size)}");
+    io.println(f"  architecture  {m.arch}, {m.n_layers} layers, dim {m.dim}, ffn {m.ffn}");
+    io.println(f"  attention     {m.n_heads} heads, {m.n_kv} KV heads, head dim {m.head_dim}");
+    io.println(f"  vocabulary    {m.vocab} tokens, chat format {tp.name}");
+    io.println(f"  trained ctx   {m.ctx_train} tokens, rope theta {m.rope_theta:.0}");
+    let counts: map[string]long;
+    let total: long = 0;
+    for (t in g.tensors) {
+        let tn: string = st_type_name(t.type);
+        counts[tn] = counts.get(tn).or(0) + t.n_elems;
+        total += t.n_elems;
+    }
+    let bil = (float)total / 1000000000.0;
+    let types = "";
+    for (k in counts.keys()) {
+        let share = (float)counts[k] * 100.0 / (float)total;
+        if (types != "") { types += ", "; }
+        types += f"{k} {share:.0}%";
+    }
+    io.println(f"  parameters    {bil:.2} B ({types})");
+    let kv_tok: long = (long)m.n_layers * m.n_kv * m.head_dim * 2 * 2;
+    io.println(f"  KV per token  {kv_tok / 1024} KiB at f16, about {kv_tok / 2048} KiB at q8_0");
+    let ctx_line = f"{o.ctx} tokens of chat: {mib(kv_tok * (long)o.ctx)} flat f16";
+    let hot: long = (long)o.hot_window;
+    if (hot > (long)o.ctx) { hot = (long)o.ctx; }
+    let tiered: long = kv_tok * hot + kv_tok * ((long)o.ctx - hot) * 17 / 32;
+    io.println(f"  memory        {ctx_line}, {mib(tiered)} tiered (hot {o.hot_window} f16 + q8_0)");
+    if (o.gpu_layers != 0) {
+        let gkv = gpu_kv_type(o.gpu_kv)?;
+        let r = model.gpu_plan(&m, o.ctx, 64, o.gpu_layers, o.vram_reserve, gkv);
+        if (r.ok() && r.value().layers > 0) {
+            let p = r.value();
+            let where = "all layers";
+            if (!p.head) { where += " (output head on the CPU)"; }
+            if (p.layers < m.n_layers) { where = f"{p.layers}/{m.n_layers} layers, the rest on the CPU"; }
+            let kvn = "f16";
+            if (p.kv_type == 8) { kvn = "q8_0"; }
+            io.println(f"  this machine  {model.gpu_name()}: {where}; {mib(p.bytes)} VRAM at --ctx {o.ctx} (context on the GPU at {kvn})");
+        } else if (r.ok()) {
+            io.println("  this machine  the GPU has no room; CPU only");
+        } else {
+            io.println("  this machine  CPU only (" + r.error() + ")");
+        }
+    }
+    return ok();
+}
+
+fn cmd_list(o: *Opts): Result[void] {
+    let models = registry.list();
+    io.println(term.bold("models") + term.dim(" (from " + registry.ollama_dir() + ")"));
+    if (len(models) == 0) { io.println("  none found"); }
+    for (m in models) { io.println(f"  {m.name}   {mib(m.size)}"); }
+    io.println("");
+    return cmd_sessions(o);
+}
+
+fn cmd_sessions(o: *Opts): Result[void] {
+    let dir = sessions_dir();
+    if (len(o.rest) >= 3 && o.rest[1] == "rm") {
+        let name = o.rest[2];
+        let a = file.remove(file.join(dir, name + ".skv"));
+        let b = file.remove(file.join(dir, name + ".json"));
+        if (a == 0 && b == 0) { return err("no session '" + name + "'"); }
+        io.println("removed session " + name);
+        return ok();
+    }
+    io.println(term.bold("sessions") + term.dim(" (in " + dir + ")"));
+    let n = 0;
+    for (f in file.list(dir)) {
+        if (!f.ends_with(".json")) { continue; }
+        let name = f.substring(0, len(f) - 5);
+        let j: Json = json.parse(file.read(file.join(dir, f)));
+        if (!j.ok()) { continue; }
+        let msgs = j.get("messages").len();
+        let size: long = file.size(file.join(dir, name + ".skv"));
+        let when = time.format("%Y-%m-%d %H:%M", (long)j.get("updated").as_int());
+        let mname = j.get("model").as_string();
+        io.println(f"  {name}   {mname}, {msgs} messages, {mib(size)} on disk, {when}");
+        n++;
+    }
+    if (n == 0) { io.println("  none yet (strata chat <model> --session <name>)"); }
+    return ok();
+}
+
+fn main(args: []string): int {
+    let r = parse_args(args);
+    if (!r.ok()) { io.eprintln("strata: " + r.error()); return 2; }
+    let o = r.value();
+    let res: Result[void];
+    if (o.cmd == "help") { usage(); return 0; }
+    else if (o.cmd == "run") { res = cmd_run(&o); }
+    else if (o.cmd == "chat") { res = cmd_chat(&o); }
+    else if (o.cmd == "bench") { res = cmd_bench(&o); }
+    else if (o.cmd == "info") { res = cmd_info(&o); }
+    else if (o.cmd == "list" || o.cmd == "ls") { res = cmd_list(&o); }
+    else if (o.cmd == "sessions") { res = cmd_sessions(&o); }
+    else if (o.cmd == "version" || o.cmd == "--version") { io.println("strata " + VERSION); return 0; }
+    else { io.eprintln("strata: unknown command '" + o.cmd + "'"); usage(); return 2; }
+    if (!res.ok()) { io.eprintln("strata: " + res.error()); return 1; }
+    return 0;
+}

@@ -1,0 +1,107 @@
+// Finds models: a .gguf path, or a model name as Ollama knows it ("qwen2.5-coder:7b",
+// "user/model:tag"), read from Ollama's own store so nothing is downloaded twice.
+//
+// Ollama keeps a manifest per name under <models>/manifests/<host>/<namespace>/<model>/<tag>;
+// its layer with mediaType application/vnd.ollama.image.model names the GGUF blob,
+// <models>/blobs/sha256-<hex>.
+
+#include <std/file>
+#include <std/os>
+#include <std/json>
+
+struct ModelRef {
+    name: string;
+    path: string;
+    size: long;
+}
+
+fn ollama_dir(): string {
+    let d: string = os.getenv("OLLAMA_MODELS");
+    if (d != "") { return d; }
+    let home: string = os.getenv("USERPROFILE");
+    if (home == "") { home = os.getenv("HOME"); }
+    return file.join(file.join(home, ".ollama"), "models");
+}
+
+fn strata_dir(): string {
+    let d: string = os.getenv("STRATA_HOME");
+    if (d != "") { return d; }
+    let home: string = os.getenv("USERPROFILE");
+    if (home == "") { home = os.getenv("HOME"); }
+    return file.join(home, ".strata");
+}
+
+priv fn last_index(s: string, c: string): int {
+    let at = -1;
+    for (i, len(s)) { if (s.substring(i, 1) == c) { at = i; } }
+    return at;
+}
+
+// "model[:tag]", "ns/model[:tag]" or "host/ns/model[:tag]" -> manifest path
+priv fn manifest_path(name: string): string {
+    let n = name;
+    let tag = "latest";
+    let colon = last_index(n, ":");
+    if (colon > last_index(n, "/")) {
+        tag = n.substring(colon + 1, len(n) - colon - 1);
+        n = n.substring(0, colon);
+    }
+    let parts = n.split("/");
+    let host = "registry.ollama.ai";
+    let ns = "library";
+    let model = n;
+    if (len(parts) == 2) { ns = parts[0]; model = parts[1]; }
+    if (len(parts) >= 3) { host = parts[0]; ns = parts[1]; model = parts[2]; }
+    let p = file.join(ollama_dir(), "manifests");
+    p = file.join(p, host);
+    p = file.join(p, ns);
+    p = file.join(p, model);
+    return file.join(p, tag);
+}
+
+priv fn blob_of(manifest: string): string {
+    let text = file.read(manifest);
+    let j: Json = json.parse(text);
+    if (!j.ok() || !j.has("layers")) { return ""; }
+    let layers = j.get("layers");
+    for (i, layers.len()) {
+        let l = layers.get(i);
+        if (l.get("mediaType").as_string() == "application/vnd.ollama.image.model") {
+            let digest = l.get("digest").as_string().replace(":", "-");
+            return file.join(file.join(ollama_dir(), "blobs"), digest);
+        }
+    }
+    return "";
+}
+
+// A path to an existing file, or an Ollama model name.
+fn resolve(name: string): Result[ModelRef] {
+    if (file.isfile(name) == 1) {
+        return ok(ModelRef { name: file.stem(name), path: name, size: file.size(name) });
+    }
+    let m = manifest_path(name);
+    if (file.isfile(m) == 0) {
+        return err(f"no model '{name}': not a file, and Ollama has no such model in {ollama_dir()}");
+    }
+    let blob = blob_of(m);
+    if (blob == "" || file.isfile(blob) == 0) { return err(f"Ollama's manifest for '{name}' names no model file that exists"); }
+    return ok(ModelRef { name: name, path: blob, size: file.size(blob) });
+}
+
+// Every model Ollama has, by the name `resolve` takes.
+fn list(): []ModelRef {
+    let out: []ModelRef;
+    let root = file.join(ollama_dir(), "manifests");
+    if (file.isdir(root) == 0) { return out; }
+    for (rel in file.walk(root)) {
+        let parts = rel.split("/");
+        if (len(parts) != 4) { continue; }
+        let name = parts[2] + ":" + parts[3];
+        if (parts[1] != "library") { name = parts[1] + "/" + name; }
+        if (parts[0] != "registry.ollama.ai") { name = parts[0] + "/" + parts[1] + "/" + parts[2] + ":" + parts[3]; }
+        let blob = blob_of(file.join(root, rel));
+        if (blob == "" || file.isfile(blob) == 0) { continue; }
+        out.push(ModelRef { name: name, path: blob, size: file.size(blob) });
+    }
+    return out;
+}

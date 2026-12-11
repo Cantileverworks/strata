@@ -1,0 +1,24 @@
+#include <std/io>
+#include <std/time>
+#include "../src/native/strata_native.h"
+#include "../src/gguf.nxa"
+
+fn main(args: []string): int {
+    let t0 = time.now_ms();
+    let r = gguf.open(args[1]);
+    if (!r.ok()) { io.println("error: " + r.error()); return 1; }
+    let g = r.value();
+    io.println(f"parsed in {time.now_ms() - t0:.1} ms; version {g.version}, {len(g.tensors)} tensors, data at {g.data_off}");
+    for (k, v in g.strs) { if (len(v) < 120) { io.println(f"  {k} = {v}"); } else { io.println(f"  {k} = <{len(v)} chars>"); } }
+    for (k, v in g.ints) { io.println(f"  {k} = {v}"); }
+    for (k, v in g.floats) { io.println(f"  {k} = {v}"); }
+    for (k, v in g.str_arrays) { io.println(f"  {k} = [{len(v)} strings] {v[0]} | {v[1]} | {v[len(v)-1]}"); }
+    for (k, v in g.int_arrays) { io.println(f"  {k} = [{len(v)} ints]"); }
+    for (k, v in g.float_arrays) { io.println(f"  {k} = [{len(v)} floats]"); }
+    let counts: map[string]int;
+    for (t in g.tensors) { let tn: string = st_type_name(t.type); counts[tn] += 1; }
+    for (k, v in counts) { io.println(f"  type {k}: {v} tensors"); }
+    for (i, 12) { let t = g.tensors[i]; io.println(f"  {t.name} {st_type_name(t.type)} {t.dims[0]}x{t.n_elems / t.dims[0]} {t.bytes}"); }
+    io.println(f"weights: {gguf.weight_bytes(&g) / 1048576} MiB");
+    return 0;
+}

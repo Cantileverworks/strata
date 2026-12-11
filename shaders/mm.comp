@@ -1,0 +1,180 @@
+#version 450
+// Matrix-matrix product for prompt processing: Y[t][row] = dot(W[row], X[t]).
+// A workgroup computes a 128-row x BN-token tile; each thread 8 rows x (BN/16)
+// tokens (rows tx*4.. and 64+tx*4.., tokens ty*4.. and 64+ty*4..), read from
+// shared memory as vec4s.
+// Weights are dequantized into shared memory once per 32-wide k step and reused
+// for all 64 tokens. Same GPU block layouts as mv.comp.
+#extension GL_EXT_control_flow_attributes : enable
+
+#define BM 128
+#ifndef BN
+#define BN 128
+#endif
+#define TN (BN / 64)          // vec4 token groups per thread
+#define BK 32
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+    uint x_off;   // floats, multiple of 4
+    uint y_off;
+    uint ld;
+    uint accumulate;
+    uint n_tok;
+} pc;
+
+shared vec4 Ws[BK][BM / 4];
+shared vec4 Xs[BK][BN / 4];
+
+uint byte_at(uint base_u32, uint byte_index) {
+    return (w[base_u32 + (byte_index >> 2)] >> ((byte_index & 3u) * 8u)) & 0xFFu;
+}
+
+vec4 nib4(uint q) { return vec4(q & 0xFu, (q >> 8) & 0xFu, (q >> 16) & 0xFu, (q >> 24) & 0xFu); }
+
+// Eight consecutive weights of a row starting at column k (k % 8 == 0).
+void load8(uint row, uint k, out vec4 lo, out vec4 hi) {
+#if TYPE == 12 || TYPE == 13
+#if TYPE == 12
+    const uint BU = 36u;
+#else
+    const uint BU = 44u;
+#endif
+    uint nb = pc.cols / 256u;
+    uint b = k / 256u, e = k % 256u, j = e / 32u, l0 = e % 32u;
+    uint base = (row * nb + b) * BU;
+    vec2 dm = unpackHalf2x16(w[base]);
+    uint sc, mn;
+    if (j < 4u) {
+        sc = byte_at(base + 1u, j) & 63u;
+        mn = byte_at(base + 1u, j + 4u) & 63u;
+    } else {
+        uint a = byte_at(base + 1u, j + 4u);
+        sc = (a & 0xFu) | ((byte_at(base + 1u, j - 4u) >> 6) << 4);
+        mn = (a >> 4) | ((byte_at(base + 1u, j) >> 6) << 4);
+    }
+    float d = dm.x * float(sc), m = dm.y * float(mn);
+    uint shift = (j & 1u) * 4u;
+#if TYPE == 12
+    uint q0 = w[base + 4u + ((j >> 1) * 32u + l0) / 4u] >> shift;
+    uint q1 = w[base + 4u + ((j >> 1) * 32u + l0) / 4u + 1u] >> shift;
+    lo = nib4(q0);
+    hi = nib4(q1);
+#else
+    uint q0 = w[base + 12u + ((j >> 1) * 32u + l0) / 4u] >> shift;
+    uint q1 = w[base + 12u + ((j >> 1) * 32u + l0) / 4u + 1u] >> shift;
+    uint h0 = w[base + 4u + l0 / 4u] >> j;
+    uint h1 = w[base + 4u + l0 / 4u + 1u] >> j;
+    lo = nib4(q0) + vec4(h0 & 1u, (h0 >> 8) & 1u, (h0 >> 16) & 1u, (h0 >> 24) & 1u) * 16.0;
+    hi = nib4(q1) + vec4(h1 & 1u, (h1 >> 8) & 1u, (h1 >> 16) & 1u, (h1 >> 24) & 1u) * 16.0;
+#endif
+    lo = lo * d - m;
+    hi = hi * d - m;
+#elif TYPE == 14
+    uint nb = pc.cols / 256u;
+    uint b = k / 256u, e = k % 256u, g = e / 16u, i0 = e % 16u;
+    uint base = (row * nb + b) * 53u;
+    uint n = g >> 3, kk = (g & 7u) >> 1, l = (g & 1u) * 16u + i0;
+    uint qlb = n * 64u + (kk & 1u) * 32u + l;
+    uint qhb = 128u + n * 32u + l;
+    uint ls = (kk >= 2u) ? 4u : 0u, hs = 2u * kk;
+    float d = unpackHalf2x16(w[base + 52u]).x * float(int(byte_at(base, 192u + g) << 24) >> 24);
+    uint ql0 = w[base + qlb / 4u] >> ls, ql1 = w[base + qlb / 4u + 1u] >> ls;
+    uint qh0 = w[base + qhb / 4u] >> hs, qh1 = w[base + qhb / 4u + 1u] >> hs;
+    lo = (vec4((ql0 & 0xFu) | ((qh0 & 3u) << 4), ((ql0 >> 8) & 0xFu) | (((qh0 >> 8) & 3u) << 4),
+               ((ql0 >> 16) & 0xFu) | (((qh0 >> 16) & 3u) << 4), ((ql0 >> 24) & 0xFu) | (((qh0 >> 24) & 3u) << 4)) - 32.0) * d;
+    hi = (vec4((ql1 & 0xFu) | ((qh1 & 3u) << 4), ((ql1 >> 8) & 0xFu) | (((qh1 >> 8) & 3u) << 4),
+               ((ql1 >> 16) & 0xFu) | (((qh1 >> 16) & 3u) << 4), ((ql1 >> 24) & 0xFu) | (((qh1 >> 24) & 3u) << 4)) - 32.0) * d;
+#elif TYPE == 8
+    uint nb = pc.cols / 32u;
+    uint b = k / 32u, l0 = k % 32u;
+    uint base = (row * nb + b) * 9u;
+    float d = unpackHalf2x16(w[base]).x;
+    uint q0 = w[base + 1u + l0 / 4u], q1 = w[base + 2u + l0 / 4u];
+    lo = vec4(bitfieldExtract(int(q0), 0, 8), bitfieldExtract(int(q0), 8, 8), bitfieldExtract(int(q0), 16, 8), bitfieldExtract(int(q0), 24, 8)) * d;
+    hi = vec4(bitfieldExtract(int(q1), 0, 8), bitfieldExtract(int(q1), 8, 8), bitfieldExtract(int(q1), 16, 8), bitfieldExtract(int(q1), 24, 8)) * d;
+#elif TYPE == 2
+    uint nb = pc.cols / 32u;
+    uint b = k / 32u, l0 = k % 32u;
+    uint base = (row * nb + b) * 5u;
+    float d = unpackHalf2x16(w[base]).x;
+    uint s = l0 >= 16u ? 4u : 0u;
+    uint li = (l0 % 16u) / 4u;
+    lo = (nib4(w[base + 1u + li] >> s) - 8.0) * d;
+    hi = (nib4(w[base + 2u + li] >> s) - 8.0) * d;
+#elif TYPE == 1
+    uint o = row * (pc.cols / 2u) + k / 2u;
+    lo = vec4(unpackHalf2x16(w[o]), unpackHalf2x16(w[o + 1u]));
+    hi = vec4(unpackHalf2x16(w[o + 2u]), unpackHalf2x16(w[o + 3u]));
+#else
+    uint o = row * pc.cols + k;
+    lo = vec4(uintBitsToFloat(w[o]), uintBitsToFloat(w[o + 1u]), uintBitsToFloat(w[o + 2u]), uintBitsToFloat(w[o + 3u]));
+    hi = vec4(uintBitsToFloat(w[o + 4u]), uintBitsToFloat(w[o + 5u]), uintBitsToFloat(w[o + 6u]), uintBitsToFloat(w[o + 7u]));
+#endif
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row0 = gl_WorkGroupID.x * BM;
+    uint tok0 = gl_WorkGroupID.y * BN;
+    uint tx = tid % 16u, ty = tid / 16u;
+    vec4 acc[TN][8];  // acc[g][i][j]: row (i < 4 ? tx*4+i : 64+tx*4+i-4), token g*64 + ty*4 + j
+    [[unroll]] for (uint g = 0u; g < TN; g++) [[unroll]] for (uint i = 0u; i < 8u; i++) acc[g][i] = vec4(0.0);
+
+    // loaders: weights, rows wr and wr+64, 8 values at k = (tid%4)*8
+    uint wr = tid / 4u, wk = (tid % 4u) * 8u;
+    uint ra = min(row0 + wr, pc.rows - 1u), rb = min(row0 + wr + 64u, pc.rows - 1u);
+    // activations: tokens xt + 64g, 8 values at k = wk
+    uint xt = tid / 4u;
+
+    for (uint k0 = 0u; k0 < pc.cols; k0 += BK) {
+        vec4 lo, hi, lo2, hi2;
+        load8(ra, k0 + wk, lo, hi);
+        load8(rb, k0 + wk, lo2, hi2);
+        uint c = wr >> 2, e = wr & 3u;
+        Ws[wk + 0u][c][e] = lo.x; Ws[wk + 1u][c][e] = lo.y; Ws[wk + 2u][c][e] = lo.z; Ws[wk + 3u][c][e] = lo.w;
+        Ws[wk + 4u][c][e] = hi.x; Ws[wk + 5u][c][e] = hi.y; Ws[wk + 6u][c][e] = hi.z; Ws[wk + 7u][c][e] = hi.w;
+        Ws[wk + 0u][c + 16u][e] = lo2.x; Ws[wk + 1u][c + 16u][e] = lo2.y; Ws[wk + 2u][c + 16u][e] = lo2.z; Ws[wk + 3u][c + 16u][e] = lo2.w;
+        Ws[wk + 4u][c + 16u][e] = hi2.x; Ws[wk + 5u][c + 16u][e] = hi2.y; Ws[wk + 6u][c + 16u][e] = hi2.z; Ws[wk + 7u][c + 16u][e] = hi2.w;
+        [[unroll]] for (uint g = 0u; g < TN; g++) {
+            uint tt = xt + 64u * g;
+            vec4 xa = vec4(0.0), xc = vec4(0.0);
+            if (tok0 + tt < pc.n_tok) {
+                uint xi = (pc.x_off + (tok0 + tt) * pc.cols + k0 + wk) >> 2;
+                xa = x4[xi]; xc = x4[xi + 1u];
+            }
+            uint xc4 = tt >> 2, xe = tt & 3u;
+            Xs[wk + 0u][xc4][xe] = xa.x; Xs[wk + 1u][xc4][xe] = xa.y; Xs[wk + 2u][xc4][xe] = xa.z; Xs[wk + 3u][xc4][xe] = xa.w;
+            Xs[wk + 4u][xc4][xe] = xc.x; Xs[wk + 5u][xc4][xe] = xc.y; Xs[wk + 6u][xc4][xe] = xc.z; Xs[wk + 7u][xc4][xe] = xc.w;
+        }
+        barrier();
+        [[unroll]] for (uint k = 0u; k < BK; k++) {
+            vec4 a0 = Ws[k][tx], a1 = Ws[k][tx + 16u];
+            [[unroll]] for (uint g = 0u; g < TN; g++) {
+                vec4 b = Xs[k][ty + 16u * g];
+                acc[g][0] += a0.x * b; acc[g][1] += a0.y * b; acc[g][2] += a0.z * b; acc[g][3] += a0.w * b;
+                acc[g][4] += a1.x * b; acc[g][5] += a1.y * b; acc[g][6] += a1.z * b; acc[g][7] += a1.w * b;
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint g = 0u; g < TN; g++) {
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            uint t = tok0 + g * 64u + ty * 4u + j;
+            if (t >= pc.n_tok) continue;
+            [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                uint r = row0 + (i < 4u ? tx * 4u + i : 64u + tx * 4u + i - 4u);
+                if (r >= pc.rows) continue;
+                uint o = pc.y_off + t * pc.ld + r;
+                if (pc.accumulate != 0u) y[o] += acc[g][i][j];
+                else y[o] = acc[g][i][j];
+            }
+        }
+    }
+}

@@ -1,0 +1,95 @@
+// Chat prompt formats. The model's GGUF carries its Jinja chat template; Strata
+// does not run Jinja, it recognises the family from the template's markers and
+// writes the turns itself. Turns are produced one at a time, so a conversation is
+// fed to the model incrementally and never re-tokenized.
+
+#include "gguf.nxa"
+
+// formats
+let const RAW: int = 0;
+let const CHATML: int = 1;
+let const LLAMA3: int = 2;
+let const LLAMA2: int = 3;
+let const MISTRAL: int = 4;
+let const PHI3: int = 5;
+
+struct Template {
+    format: int;
+    name: string;
+    default_system: string;
+}
+
+fn detect(g: *Gguf): Template {
+    let t = gguf.get_str(g, "tokenizer.chat_template", "");
+    let name = gguf.get_str(g, "general.name", "");
+    let tp = Template { format: RAW, name: "raw" };
+    if (t.contains("<|im_start|>")) {
+        tp.format = CHATML; tp.name = "chatml";
+        // Qwen 2.x templates add this when there is no system message
+        if (t.contains("You are Qwen, created by Alibaba Cloud")) {
+            tp.default_system = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
+        }
+    } else if (t.contains("<|start_header_id|>")) {
+        tp.format = LLAMA3; tp.name = "llama3";
+    } else if (t.contains("<|user|>") && t.contains("<|end|>")) {
+        tp.format = PHI3; tp.name = "phi3";
+    } else if (t.contains("<<SYS>>")) {
+        tp.format = LLAMA2; tp.name = "llama2";
+    } else if (t.contains("[INST]")) {
+        tp.format = MISTRAL; tp.name = "mistral";
+    } else if (t == "" && name.lower().contains("instruct")) {
+        tp.format = CHATML; tp.name = "chatml";
+    }
+    return tp;
+}
+
+fn by_name(name: string): Result[Template] {
+    let tp = Template { format: RAW, name: name };
+    if (name == "raw") { return ok(tp); }
+    if (name == "chatml") { tp.format = CHATML; return ok(tp); }
+    if (name == "llama3") { tp.format = LLAMA3; return ok(tp); }
+    if (name == "llama2") { tp.format = LLAMA2; return ok(tp); }
+    if (name == "mistral") { tp.format = MISTRAL; return ok(tp); }
+    if (name == "phi3") { tp.format = PHI3; return ok(tp); }
+    return err("unknown template '" + name + "' (raw, chatml, llama3, llama2, mistral, phi3)");
+}
+
+// The text of a user turn and the start of the assistant's reply. `first` turns
+// carry the system prompt (formats without a system role fold it into the first
+// user message).
+fn user_turn(tp: *Template, system: string, msg: string, first: bool): string {
+    let sys = system;
+    if (sys == "") { sys = tp.default_system; }
+    let s = "";
+    if (tp.format == CHATML) {
+        if (first && sys != "") { s += "<|im_start|>system\n" + sys + "<|im_end|>\n"; }
+        s += "<|im_start|>user\n" + msg + "<|im_end|>\n<|im_start|>assistant\n";
+    } else if (tp.format == LLAMA3) {
+        if (first && sys != "") { s += "<|start_header_id|>system<|end_header_id|>\n\n" + sys + "<|eot_id|>"; }
+        s += "<|start_header_id|>user<|end_header_id|>\n\n" + msg + "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n";
+    } else if (tp.format == PHI3) {
+        if (first && sys != "") { s += "<|system|>\n" + sys + "<|end|>\n"; }
+        s += "<|user|>\n" + msg + "<|end|>\n<|assistant|>\n";
+    } else if (tp.format == LLAMA2) {
+        if (!first) { s += "<s>"; }
+        if (first && sys != "") { s += "[INST] <<SYS>>\n" + sys + "\n<</SYS>>\n\n" + msg + " [/INST]"; }
+        else { s += "[INST] " + msg + " [/INST]"; }
+    } else if (tp.format == MISTRAL) {
+        if (first && sys != "") { s += "[INST] " + sys + "\n\n" + msg + "[/INST]"; }
+        else { s += "[INST] " + msg + "[/INST]"; }
+    } else {
+        if (first && sys != "") { s += sys + "\n\n"; }
+        s += msg;
+    }
+    return s;
+}
+
+// What closes the assistant's turn in the conversation: the end marker the model
+// stopped on (never fed to it, since generation stops there) and what follows it.
+fn end_turn(tp: *Template): string {
+    if (tp.format == CHATML) { return "<|im_end|>\n"; }
+    if (tp.format == LLAMA3) { return "<|eot_id|>"; }
+    if (tp.format == PHI3) { return "<|end|>\n"; }
+    if (tp.format == LLAMA2 || tp.format == MISTRAL) { return "</s>"; }
+    return "\n";
+}

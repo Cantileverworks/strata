@@ -1,0 +1,6 @@
+{
+  "name": "strata",
+  "entry": "src/strata.nxa",
+  "output": "strata",
+  "dependencies": {}
+}

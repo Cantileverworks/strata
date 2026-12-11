@@ -1,0 +1,376 @@
+// Strata's tiered, paged KV cache: the model's memory of a conversation.
+//
+// Ollama-style engines reserve the whole context window's KV up front, in one
+// precision, in VRAM. Strata keeps it in strata instead:
+//
+//   hot   the most recent `hot_window` tokens, at full KV precision (f16)
+//   cold  older pages, re-quantized (q8_0 by default: about half the bytes)
+//   disk  a saved session's pages, mapped straight from the .skv file; the OS
+//         pages them in when attention reads them and can drop them under
+//         memory pressure, so a long history costs no private RAM
+//
+// Pages are allocated as the conversation grows, never up front. A page is
+// `page_size` token slots for one layer (K rows then V rows), and every layer
+// shares the same page boundaries and page type.
+//
+// Context shift drops whole pages after the kept prefix and re-rotates the rest,
+// so nothing is copied.
+
+#include "native/strata_native.h"
+
+let const T_F32: int = 0;
+let const T_F16: int = 1;
+let const T_Q4_0: int = 2;
+let const T_Q8_0: int = 8;
+
+struct Config {
+    page_size: int = 64;
+    hot_type: int = 1;       // T_F16
+    cold_type: int = 8;      // T_Q8_0; set equal to hot_type to disable compression
+    hot_window: int = 512;   // tokens kept hot, counted back from the newest
+    max_ctx: int = 8192;
+    keep: int = 0;           // tokens a context shift never drops (system prompt)
+}
+
+struct KvCache {
+    cfg: Config;
+    n_layers: int;
+    n_kv_heads: int;
+    head_dim: int;
+    kv_dim: int;
+    pages: [][]*unsigned char;   // [layer][page]
+    page_type: []int;
+    page_owned: []bool;          // allocated here (vs. mapped from a session file)
+    tokens: []int;               // the token ids the cache holds, in order
+    n: int;                      // number of positions filled
+    mapping: *unsigned char;     // session file mapping, if restored
+    shifts: int;                 // context shifts performed
+    // Changes that rewrite positions already held (clear, load, shift) start a new
+    // epoch, so mirrors of the cache (the GPU's) know to refresh. `stable` leading
+    // positions were left unchanged by the change from `prev_epoch`.
+    epoch: long;
+    prev_epoch: long;
+    stable: int;
+}
+
+priv fn new_epoch(kv: *KvCache, stable: int) {
+    kv.prev_epoch = kv.epoch;
+    let e: long = st_next_id();
+    kv.epoch = e;
+    kv.stable = stable;
+}
+
+fn create(n_layers: int, n_kv_heads: int, head_dim: int, cfg: Config): KvCache {
+    let kv = KvCache { cfg: cfg, n_layers: n_layers, n_kv_heads: n_kv_heads, head_dim: head_dim, kv_dim: n_kv_heads * head_dim };
+    for (l, n_layers) {
+        let ps: []*unsigned char;
+        kv.pages.push(ps);
+    }
+    new_epoch(&kv, 0);
+    return kv;
+}
+
+fn page_bytes(kv: *KvCache, type: int): long {
+    return st_kv_row_bytes(type, kv.kv_dim) * (long)kv.cfg.page_size * 2;
+}
+
+fn n_pages(kv: *KvCache): int { return len(kv.page_type); }
+
+// Makes room for positions [0, total).
+fn ensure(kv: *KvCache, total: int) {
+    let need = (total + kv.cfg.page_size - 1) / kv.cfg.page_size;
+    while (len(kv.page_type) < need) {
+        let t = kv.cfg.hot_type;
+        let bytes = page_bytes(kv, t);
+        for (l, kv.n_layers) { kv.pages[l].push(st_alloc_u8(bytes)); }
+        kv.page_type.push(t);
+        kv.page_owned.push(true);
+    }
+}
+
+priv fn free_page(kv: *KvCache, p: int) {
+    if (kv.page_owned[p]) {
+        for (l, kv.n_layers) { st_free_u8(kv.pages[l][p]); }
+    }
+}
+
+// A page restored from disk is read-only; copy it into RAM before writing to it.
+priv fn make_writable(kv: *KvCache, p: int) {
+    if (kv.page_owned[p]) { return; }
+    let t = kv.page_type[p];
+    let bytes = page_bytes(kv, t);
+    for (l, kv.n_layers) {
+        let mem: *unsigned char = st_alloc_u8(bytes);
+        st_copy(mem, kv.pages[l][p], bytes);
+        kv.pages[l][p] = mem;
+    }
+    kv.page_owned[p] = true;
+}
+
+// Stores K and V rows for n_tok tokens starting at position pos, for one layer.
+fn write(kv: *KvCache, layer: int, pos: int, k: *float32, v: *float32, n_tok: int) {
+    let ps = kv.cfg.page_size;
+    for (t, n_tok) {
+        let at = pos + t;
+        let p = at / ps;
+        let s = at % ps;
+        if (!kv.page_owned[p]) { make_writable(kv, p); }
+        let type = kv.page_type[p];
+        let rb: long = st_kv_row_bytes(type, kv.kv_dim);
+        let base: *unsigned char = kv.pages[layer][p];
+        st_kv_store(base + rb * (long)s, type, k + (long)t * kv.kv_dim, kv.kv_dim);
+        st_kv_store(base + rb * (long)(ps + s), type, v + (long)t * kv.kv_dim, kv.kv_dim);
+    }
+}
+
+// Reads back the K and V rows of one position, as floats.
+fn read(kv: *KvCache, layer: int, pos: int, k: *float32, v: *float32) {
+    let ps = kv.cfg.page_size;
+    let p = pos / ps;
+    let s = pos % ps;
+    let type = kv.page_type[p];
+    let rb: long = st_kv_row_bytes(type, kv.kv_dim);
+    let base: *unsigned char = kv.pages[layer][p];
+    st_kv_load(base + rb * (long)s, type, k, kv.kv_dim);
+    st_kv_load(base + rb * (long)(ps + s), type, v, kv.kv_dim);
+}
+
+// Forgets everything from position n on (keeps the first n tokens).
+fn truncate(kv: *KvCache, n: int) {
+    if (n >= kv.n) { return; }
+    if (n < 0) { n = 0; }
+    let keep_pages = (n + kv.cfg.page_size - 1) / kv.cfg.page_size;
+    while (len(kv.page_type) > keep_pages) {
+        let p = len(kv.page_type) - 1;
+        free_page(kv, p);
+        for (l, kv.n_layers) { kv.pages[l].pop(); }
+        kv.page_type.pop();
+        kv.page_owned.pop();
+    }
+    kv.n = n;
+    while (len(kv.tokens) > n) { kv.tokens.pop(); }
+}
+
+fn clear(kv: *KvCache) {
+    truncate(kv, 0);
+    new_epoch(kv, 0);
+    if (kv.mapping != null) { st_unmap(kv.mapping); kv.mapping = null; }
+}
+
+// How many leading tokens of `toks` the cache already holds.
+fn common_prefix(kv: *KvCache, toks: []int): int {
+    let n = 0;
+    let lim = kv.n;
+    if (len(toks) < lim) { lim = len(toks); }
+    while (n < lim && kv.tokens[n] == toks[n]) { n++; }
+    return n;
+}
+
+// Moves full pages that have left the hot window down to the cold type.
+fn compact(kv: *KvCache) {
+    if (kv.cfg.cold_type == kv.cfg.hot_type) { return; }
+    let ps = kv.cfg.page_size;
+    let cold_end = kv.n - kv.cfg.hot_window;   // positions before this may go cold
+    if (cold_end <= 0) { return; }
+    let full = cold_end / ps;
+    for (p, full) {
+        if (!kv.page_owned[p] || kv.page_type[p] != kv.cfg.hot_type) { continue; }
+        let to = kv.cfg.cold_type;
+        let bytes = page_bytes(kv, to);
+        for (l, kv.n_layers) {
+            let dst: *unsigned char = st_alloc_u8(bytes);
+            st_kv_convert_page(dst, to, kv.pages[l][p], kv.page_type[p], ps, kv.kv_dim);
+            st_free_u8(kv.pages[l][p]);
+            kv.pages[l][p] = dst;
+        }
+        kv.page_type[p] = to;
+    }
+}
+
+// Context shift: when the next `incoming` tokens would overflow max_ctx, drop
+// whole pages right after the kept prefix and re-rotate the pages that remain.
+// Returns the number of positions dropped (0 if no shift was needed).
+fn shift_if_needed(kv: *KvCache, incoming: int, n_rot: int, theta: float, freq_scale: float, neox: bool, freq_factors: *float32): int {
+    if (kv.n + incoming <= kv.cfg.max_ctx) { return 0; }
+    let ps = kv.cfg.page_size;
+    let first = (kv.cfg.keep + ps - 1) / ps;        // first page that may go
+    let total_pages = len(kv.page_type);
+    let full_pages = kv.n / ps;
+    // drop about half of what is droppable, at least enough to fit
+    let need = kv.n + incoming - kv.cfg.max_ctx;
+    let drop = (full_pages - first) / 2;
+    let min_drop = (need + ps - 1) / ps;
+    if (drop < min_drop) { drop = min_drop; }
+    if (first + drop > full_pages) { drop = full_pages - first; }
+    if (drop <= 0) { return 0; }
+
+    for (p, drop) { free_page(kv, first + p); }
+    for (l, kv.n_layers) {
+        let kept: []*unsigned char;
+        for (p, total_pages) { if (p < first || p >= first + drop) { kept.push(kv.pages[l][p]); } }
+        kv.pages[l] = kept;
+    }
+    let types: []int;
+    let owned: []bool;
+    for (p, total_pages) {
+        if (p < first || p >= first + drop) { types.push(kv.page_type[p]); owned.push(kv.page_owned[p]); }
+    }
+    kv.page_type = types;
+    kv.page_owned = owned;
+
+    let removed = drop * ps;
+    let toks: []int;
+    for (i, kv.n) { if (i < first * ps || i >= first * ps + removed) { toks.push(kv.tokens[i]); } }
+    kv.tokens = toks;
+    kv.n = kv.n - removed;
+
+    // pages after the gap moved back by `removed` positions: rotate their keys
+    let nf = 0;
+    if (neox) { nf = 1; }
+    for (p, len(kv.page_type)) {
+        if (p < first) { continue; }
+        make_writable(kv, p);
+        let used = kv.n - p * ps;
+        if (used > ps) { used = ps; }
+        if (used <= 0) { continue; }
+        for (l, kv.n_layers) {
+            st_kv_rope_shift(kv.pages[l][p], kv.page_type[p], ps, used, kv.kv_dim, kv.n_kv_heads, kv.head_dim,
+                             n_rot, (float32)theta, (float32)freq_scale, nf, -removed, freq_factors);
+        }
+    }
+    kv.shifts++;
+    new_epoch(kv, first * ps);
+    return removed;
+}
+
+// ---- accounting ----
+
+struct Usage {
+    hot_bytes: long;
+    cold_bytes: long;
+    disk_bytes: long;
+    hot_pages: int;
+    cold_pages: int;
+    disk_pages: int;
+}
+
+fn usage(kv: *KvCache): Usage {
+    let u = Usage {};
+    for (p, len(kv.page_type)) {
+        let b = page_bytes(kv, kv.page_type[p]) * (long)kv.n_layers;
+        if (!kv.page_owned[p]) { u.disk_bytes += b; u.disk_pages++; }
+        else if (kv.page_type[p] == kv.cfg.hot_type) { u.hot_bytes += b; u.hot_pages++; }
+        else { u.cold_bytes += b; u.cold_pages++; }
+    }
+    return u;
+}
+
+// What a fixed, preallocated f16 cache for max_ctx would cost (the usual approach).
+fn flat_f16_bytes(kv: *KvCache): long {
+    return st_kv_row_bytes(T_F16, kv.kv_dim) * 2 * (long)kv.cfg.max_ctx * (long)kv.n_layers;
+}
+
+// ---- sessions on disk ----
+//
+// .skv layout (little-endian):
+//   "SKV1"  i32 version  i32 n_layers  i32 n_kv_heads  i32 head_dim  i32 page_size
+//   i32 n_tokens  i32 n_pages  i32 id_len  id bytes  pad to 8
+//   i32 tokens[n_tokens]  i32 page_type[n_pages]  pad to 64
+//   for each page p, for each layer l: page bytes, padded to 64
+
+priv fn pad_to(h: long, align: long) {
+    let at: long = st_file_tell(h);
+    let z: *unsigned char = st_alloc_u8(align);
+    let n = (align - at % align) % align;
+    if (n > 0) { st_file_write(h, z, n); }
+    st_free_u8(z);
+}
+
+fn save(kv: *KvCache, path: string, model_id: string): Result[void] {
+    // Windows will not replace a file that is mapped: bring mapped pages into RAM
+    // first. Callers can load() the saved file again to move them back to disk.
+    if (kv.mapping != null) {
+        for (p, len(kv.page_type)) { make_writable(kv, p); }
+        st_unmap(kv.mapping);
+        kv.mapping = null;
+    }
+    let tmp = path + ".tmp";
+    let h: long = st_file_open_write(tmp);
+    if (h == 0) { return err("cannot write " + tmp); }
+    st_file_write_i32(h, 0x31564B53);   // "SKV1"
+    st_file_write_i32(h, 1);
+    st_file_write_i32(h, kv.n_layers);
+    st_file_write_i32(h, kv.n_kv_heads);
+    st_file_write_i32(h, kv.head_dim);
+    st_file_write_i32(h, kv.cfg.page_size);
+    st_file_write_i32(h, kv.n);
+    let np = (kv.n + kv.cfg.page_size - 1) / kv.cfg.page_size;
+    st_file_write_i32(h, np);
+    st_file_write_i32(h, len(model_id));
+    let idbuf: *unsigned char = st_alloc_u8((long)len(model_id) + 1);
+    for (i, len(model_id)) { idbuf[i] = (unsigned char)model_id[i]; }
+    st_file_write(h, idbuf, (long)len(model_id));
+    st_free_u8(idbuf);
+    pad_to(h, 8);
+    for (i, kv.n) { st_file_write_i32(h, kv.tokens[i]); }
+    for (p, np) { st_file_write_i32(h, kv.page_type[p]); }
+    pad_to(h, 64);
+    let okw = true;
+    for (p, np) {
+        let bytes = page_bytes(kv, kv.page_type[p]);
+        for (l, kv.n_layers) {
+            if (st_file_write(h, kv.pages[l][p], bytes) == 0) { okw = false; }
+            pad_to(h, 64);
+        }
+    }
+    st_file_close(h);
+    if (!okw) { st_file_delete(tmp); return err("write failed for " + path); }
+    if (st_file_rename(tmp, path) == 0) { return err("cannot replace " + path); }
+    return ok();
+}
+
+// Restores a session: full pages stay mapped from disk, the partial tail page is
+// copied into RAM so generation can continue writing into it.
+fn load(kv: *KvCache, path: string, model_id: string): Result[void] {
+    let base: *unsigned char = st_map(path);
+    if (base == null) { return err("cannot open session " + path); }
+    let size: long = st_map_size(base);
+    if (size < 40 || st_rd_u32(base, 0) != 0x31564B53) { st_unmap(base); return err(path + " is not a Strata session"); }
+    let nl = st_rd_i32(base, 8);
+    let nkv = st_rd_i32(base, 12);
+    let hd = st_rd_i32(base, 16);
+    let ps = st_rd_i32(base, 20);
+    let nt = st_rd_i32(base, 24);
+    let np = st_rd_i32(base, 28);
+    let idl = st_rd_i32(base, 32);
+    let id = "";
+    for (i, idl) { id += (char)st_rd_u8(base, 36 + (long)i); }
+    if (id != model_id) { st_unmap(base); return err("session was made with a different model (" + id + ")"); }
+    if (nl != kv.n_layers || nkv != kv.n_kv_heads || hd != kv.head_dim) { st_unmap(base); return err("session shape does not match the model"); }
+    if (ps != kv.cfg.page_size) { st_unmap(base); return err(f"session page size {ps} differs from this cache's {kv.cfg.page_size}"); }
+
+    clear(kv);
+    let off: long = 36 + (long)idl;
+    off = (off + 7) / 8 * 8;
+    for (i, nt) { kv.tokens.push(st_rd_i32(base, off)); off += 4; }
+    let types: []int;
+    for (p, np) { types.push(st_rd_i32(base, off)); off += 4; }
+    off = (off + 63) / 64 * 64;
+    for (p, np) {
+        let bytes = page_bytes(kv, types[p]);
+        for (l, kv.n_layers) {
+            if (off + bytes > size) { kv.tokens.clear(); st_unmap(base); return err("session file is truncated"); }
+            kv.pages[l].push(base + off);
+            off += bytes;
+            off = (off + 63) / 64 * 64;
+        }
+        kv.page_type.push(types[p]);
+        kv.page_owned.push(false);
+    }
+    kv.n = nt;
+    kv.mapping = base;
+    // the tail page will be written to next
+    if (nt % ps != 0 && np > 0) { make_writable(kv, np - 1); }
+    st_prefetch(base, size);
+    return ok();
+}

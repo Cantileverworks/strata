@@ -1,0 +1,426 @@
+// Byte-level BPE tokenizer (GPT-2 family: Qwen2, Llama 3, and similar).
+//
+// Text is split on special tokens, cut into pieces by the model's pre-tokenizer
+// pattern (hand-compiled here, no regex engine), each piece is mapped byte-by-byte
+// into GPT-2's printable alphabet, and the merge table is applied by rank.
+
+#include "native/strata_native.h"
+#include "gguf.nxa"
+
+// pre-tokenizer flavours
+let const PRE_GPT2: int = 0;    // 's|'t|... | ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
+let const PRE_LLAMA3: int = 1;  // ...|\p{N}{1,3}|...
+let const PRE_QWEN2: int = 2;   // ...|\p{N}|...
+
+// codepoint classes
+let const C_OTHER: int = 0;
+let const C_LETTER: int = 1;
+let const C_NUMBER: int = 2;
+let const C_SPACE: int = 3;
+
+struct Tokenizer {
+    vocab: []string;
+    types: []int;
+    ids: map[string]int;
+    ranks: map[string]int;
+    specials: []string;        // longest first
+    special_ids: []int;
+    byte_enc: []string;        // byte -> its printable stand-in (UTF-8)
+    byte_dec: map[int]int;     // stand-in codepoint -> byte
+    bos: int = -1;
+    eos: int = -1;
+    add_bos: bool;
+    stops: []int;
+    pre: int = 2;
+    cache: map[string][]int;
+}
+
+// ---- UTF-8 ----
+
+priv fn utf8_encode(cp: int): string {
+    let s = "";
+    if (cp < 0x80) {
+        s += (char)cp;
+    } else if (cp < 0x800) {
+        s += (char)(0xC0 | (cp >> 6));
+        s += (char)(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        s += (char)(0xE0 | (cp >> 12));
+        s += (char)(0x80 | ((cp >> 6) & 0x3F));
+        s += (char)(0x80 | (cp & 0x3F));
+    } else {
+        s += (char)(0xF0 | (cp >> 18));
+        s += (char)(0x80 | ((cp >> 12) & 0x3F));
+        s += (char)(0x80 | ((cp >> 6) & 0x3F));
+        s += (char)(0x80 | (cp & 0x3F));
+    }
+    return s;
+}
+
+// Decodes text into codepoints and the byte offset each one starts at.
+priv fn utf8_decode(s: string, cps: *[]int, offs: *[]int) {
+    let n = len(s);
+    let i = 0;
+    while (i < n) {
+        let c = (int)s[i] & 255;
+        let cp = c;
+        let w = 1;
+        if (c >= 0xF0 && i + 3 < n) {
+            cp = ((c & 7) << 18) | (((int)s[i + 1] & 63) << 12) | (((int)s[i + 2] & 63) << 6) | ((int)s[i + 3] & 63);
+            w = 4;
+        } else if (c >= 0xE0 && i + 2 < n) {
+            cp = ((c & 15) << 12) | (((int)s[i + 1] & 63) << 6) | ((int)s[i + 2] & 63);
+            w = 3;
+        } else if (c >= 0xC0 && i + 1 < n) {
+            cp = ((c & 31) << 6) | ((int)s[i + 1] & 63);
+            w = 2;
+        }
+        cps.push(cp);
+        offs.push(i);
+        i += w;
+    }
+    offs.push(n);
+}
+
+// ---- Unicode classes (\p{L}, \p{N}, \s), close enough for pre-tokenizing ----
+
+fn classify(cp: int): int {
+    if (cp < 128) {
+        if ((cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)) { return C_LETTER; }
+        if (cp >= 48 && cp <= 57) { return C_NUMBER; }
+        if (cp == 32 || (cp >= 9 && cp <= 13)) { return C_SPACE; }
+        return C_OTHER;
+    }
+    // whitespace
+    if (cp == 0x85 || cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) ||
+        cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000) { return C_SPACE; }
+    // numbers
+    if (cp == 0xB2 || cp == 0xB3 || cp == 0xB9 || (cp >= 0xBC && cp <= 0xBE)) { return C_NUMBER; }
+    if ((cp >= 0x660 && cp <= 0x669) || (cp >= 0x6F0 && cp <= 0x6F9) || (cp >= 0x966 && cp <= 0x96F) ||
+        (cp >= 0x9E6 && cp <= 0x9EF) || (cp >= 0xE50 && cp <= 0xE59) || (cp >= 0x2070 && cp <= 0x2079) ||
+        (cp >= 0x2080 && cp <= 0x2089) || (cp >= 0x2150 && cp <= 0x2189) || (cp >= 0x2460 && cp <= 0x249B) ||
+        (cp >= 0x24EA && cp <= 0x24FF) || (cp >= 0x2776 && cp <= 0x2793) || cp == 0x3007 ||
+        (cp >= 0x3021 && cp <= 0x3029) || (cp >= 0xFF10 && cp <= 0xFF19)) { return C_NUMBER; }
+    // Latin-1 letters ª µ º and À..ÿ except × ÷
+    if (cp == 0xAA || cp == 0xB5 || cp == 0xBA) { return C_LETTER; }
+    if (cp < 0xC0) { return C_OTHER; }
+    if (cp == 0xD7 || cp == 0xF7) { return C_OTHER; }
+    // combining marks, punctuation, symbols, arrows, box drawing, emoji, ...
+    if ((cp >= 0x300 && cp <= 0x36F) || (cp >= 0x2000 && cp <= 0x2BFF) || (cp >= 0x2E00 && cp <= 0x2E7F) ||
+        (cp >= 0x3001 && cp <= 0x3004) || (cp >= 0x3008 && cp <= 0x3020) || (cp >= 0x3030 && cp <= 0x303F) ||
+        (cp >= 0xFE00 && cp <= 0xFE6F) || (cp >= 0xFF01 && cp <= 0xFF0F) || (cp >= 0xFF1A && cp <= 0xFF20) ||
+        (cp >= 0xFF3B && cp <= 0xFF40) || (cp >= 0xFF5B && cp <= 0xFF65) || (cp >= 0xFFF0 && cp <= 0xFFFF) ||
+        (cp >= 0x1F000 && cp <= 0x1FAFF) || (cp >= 0xE0000 && cp <= 0xE007F) ||
+        cp == 0x55A || cp == 0x589 || cp == 0x5BE || cp == 0x5C0 || cp == 0x5C3 || cp == 0x5F3 || cp == 0x5F4 ||
+        (cp >= 0x600 && cp <= 0x60F) || cp == 0x61B || cp == 0x61F || cp == 0x66A || cp == 0x66B || cp == 0x66C ||
+        cp == 0x6D4 || cp == 0x964 || cp == 0x965 || cp == 0x970 || cp == 0xE3F || cp == 0xE4F) { return C_OTHER; }
+    return C_LETTER;
+}
+
+// ---- loading ----
+
+priv fn build_byte_tables(t: *Tokenizer) {
+    let direct: []bool;
+    for (b, 256) { direct.push((b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255)); }
+    let n = 0;
+    for (b, 256) {
+        let cp = b;
+        if (!direct[b]) { cp = 256 + n; n++; }
+        t.byte_enc.push(utf8_encode(cp));
+        t.byte_dec[cp] = b;
+    }
+}
+
+fn load(g: *Gguf): Result[Tokenizer] {
+    let model = gguf.get_str(g, "tokenizer.ggml.model", "");
+    if (model != "gpt2") {
+        return err("tokenizer '" + model + "' is not supported yet (only byte-level BPE / gpt2)");
+    }
+    if (!g.str_arrays.has("tokenizer.ggml.tokens")) { return err("model has no vocabulary"); }
+    let t = Tokenizer {};
+    t.vocab = g.str_arrays["tokenizer.ggml.tokens"];
+    if (g.int_arrays.has("tokenizer.ggml.token_type")) { t.types = g.int_arrays["tokenizer.ggml.token_type"]; }
+    while (len(t.types) < len(t.vocab)) { t.types.push(1); }
+    for (i, len(t.vocab)) { t.ids[t.vocab[i]] = i; }
+    if (g.str_arrays.has("tokenizer.ggml.merges")) {
+        let merges = g.str_arrays["tokenizer.ggml.merges"];
+        for (i, len(merges)) { t.ranks[merges[i]] = i; }
+    }
+    build_byte_tables(&t);
+
+    let pre = gguf.get_str(g, "tokenizer.ggml.pre", "default");
+    if (pre == "qwen2" || pre == "deepseek-r1-qwen") { t.pre = PRE_QWEN2; }
+    else if (pre == "llama-bpe" || pre == "llama3" || pre == "smaug-bpe" || pre == "dbrx") { t.pre = PRE_LLAMA3; }
+    else if (pre == "gpt-2" || pre == "default" || pre == "gpt2") { t.pre = PRE_GPT2; }
+    else { t.pre = PRE_LLAMA3; }
+
+    t.bos = (int)gguf.get_int(g, "tokenizer.ggml.bos_token_id", -1);
+    t.eos = (int)gguf.get_int(g, "tokenizer.ggml.eos_token_id", -1);
+    t.add_bos = gguf.get_int(g, "tokenizer.ggml.add_bos_token", 0) != 0;
+
+    // special tokens: control (3) and user-defined (4), longest first
+    let order: []int;
+    for (i, len(t.vocab)) {
+        if ((t.types[i] == 3 || t.types[i] == 4) && len(t.vocab[i]) > 0) { order.push(i); }
+    }
+    let vocab = t.vocab;
+    order.sort_by(fn (a, b) { return len(vocab[a]) > len(vocab[b]); });
+    for (i in order) { t.specials.push(t.vocab[i]); t.special_ids.push(i); }
+
+    if (t.eos >= 0) { t.stops.push(t.eos); }
+    let stop_names = ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>", "<|end|>", "<end_of_turn>", "<|eom_id|>", "</s>"];
+    for (name in stop_names) {
+        let id = t.ids.get(name).or(-1);
+        if (id >= 0 && !t.stops.contains(id)) { t.stops.push(id); }
+    }
+    return ok(t);
+}
+
+fn n_vocab(t: *Tokenizer): int { return len(t.vocab); }
+
+fn is_stop(t: *Tokenizer, id: int): bool { return t.stops.contains(id); }
+
+fn token_id(t: *Tokenizer, text: string): int { return t.ids.get(text).or(-1); }
+
+// ---- pre-tokenizer ----
+
+// Splits text into the pieces BPE runs on, following the model's pattern.
+fn pre_split(t: *Tokenizer, text: string): []string {
+    let cps: []int;
+    let offs: []int;
+    utf8_decode(text, &cps, &offs);
+    let n = len(cps);
+    let cls: []int;
+    for (cp in cps) { cls.push(classify(cp)); }
+    let pieces: []string;
+    let i = 0;
+    while (i < n) {
+        let end = match_at(t.pre, &cps, &cls, i, n);
+        pieces.push(text.substring(offs[i], offs[end] - offs[i]));
+        i = end;
+    }
+    return pieces;
+}
+
+priv fn lower_ascii(cp: int): int {
+    if (cp >= 65 && cp <= 90) { return cp + 32; }
+    return cp;
+}
+
+priv fn is_nl(cp: int): bool { return cp == 10 || cp == 13; }
+
+// End (exclusive) of the pattern match that starts at i.
+priv fn match_at(pre: int, cps: *[]int, cls: *[]int, i: int, n: int): int {
+    let c = (*cps)[i];
+    let k = (*cls)[i];
+
+    // contractions: 's 't 're 've 'm 'll 'd (case-insensitive except for GPT-2)
+    if (c == 39 && i + 1 < n) {
+        let a = (*cps)[i + 1];
+        if (pre != PRE_GPT2) { a = lower_ascii(a); }
+        let b = -1;
+        if (i + 2 < n) { b = (*cps)[i + 2]; if (pre != PRE_GPT2) { b = lower_ascii(b); } }
+        if (a == 115 || a == 116 || a == 109 || a == 100) { return i + 2; }            // s t m d
+        if ((a == 114 && b == 101) || (a == 118 && b == 101) || (a == 108 && b == 108)) { return i + 3; } // re ve ll
+    }
+
+    if (pre == PRE_GPT2) {
+        // ' ?\p{L}+' | ' ?\p{N}+' | ' ?[^\s\p{L}\p{N}]+'
+        let j = i;
+        if (c == 32 && i + 1 < n && (*cls)[i + 1] != C_SPACE) { j = i + 1; }
+        let kj = (*cls)[j];
+        if (kj != C_SPACE) {
+            let e = j;
+            while (e < n && (*cls)[e] == kj) { e++; }
+            return e;
+        }
+    } else {
+        // [^\r\n\p{L}\p{N}]?\p{L}+
+        if (k == C_LETTER) {
+            let e = i;
+            while (e < n && (*cls)[e] == C_LETTER) { e++; }
+            return e;
+        }
+        if (k != C_NUMBER && !is_nl(c) && i + 1 < n && (*cls)[i + 1] == C_LETTER) {
+            let e = i + 1;
+            while (e < n && (*cls)[e] == C_LETTER) { e++; }
+            return e;
+        }
+        // \p{N} (Qwen2) or \p{N}{1,3} (Llama 3)
+        if (k == C_NUMBER) {
+            let lim = 1;
+            if (pre == PRE_LLAMA3) { lim = 3; }
+            let e = i;
+            while (e < n && e - i < lim && (*cls)[e] == C_NUMBER) { e++; }
+            return e;
+        }
+        // ' ?[^\s\p{L}\p{N}]+[\r\n]*'
+        let j = i;
+        if (c == 32 && i + 1 < n && (*cls)[i + 1] == C_OTHER) { j = i + 1; }
+        if ((*cls)[j] == C_OTHER) {
+            let e = j;
+            while (e < n && (*cls)[e] == C_OTHER) { e++; }
+            while (e < n && is_nl((*cps)[e])) { e++; }
+            return e;
+        }
+        // '\s*[\r\n]+'
+        if (k == C_SPACE) {
+            let e = i;
+            let last_nl = -1;
+            while (e < n && (*cls)[e] == C_SPACE) {
+                if (is_nl((*cps)[e])) { last_nl = e; }
+                e++;
+            }
+            if (last_nl >= 0) { return last_nl + 1; }
+        }
+    }
+
+    // '\s+(?!\S)' | '\s+'
+    if (k == C_SPACE) {
+        let e = i;
+        while (e < n && (*cls)[e] == C_SPACE) { e++; }
+        if (e == n || e - i == 1) { return e; }
+        return e - 1;
+    }
+    return i + 1;
+}
+
+// ---- BPE ----
+
+priv fn bpe(t: *Tokenizer, piece: string, out: *[]int) {
+    if (t.cache.has(piece)) {
+        for (id in t.cache[piece]) { out.push(id); }
+        return;
+    }
+    // map bytes to stand-ins, one symbol per byte
+    let mapped = "";
+    let syms: []string;
+    for (i, len(piece)) {
+        let e = t.byte_enc[(int)piece[i] & 255];
+        mapped += e;
+        syms.push(e);
+    }
+    let result: []int;
+    let whole = t.ids.get(mapped).or(-1);
+    if (whole >= 0) {
+        result.push(whole);
+    } else {
+        while (len(syms) > 1) {
+            let best = -1;
+            let best_rank = 2147483647;
+            for (i, len(syms) - 1) {
+                let r = t.ranks.get(syms[i] + " " + syms[i + 1]).or(-1);
+                if (r >= 0 && r < best_rank) { best_rank = r; best = i; }
+            }
+            if (best < 0) { break; }
+            syms[best] = syms[best] + syms[best + 1];
+            syms.remove(best + 1);
+        }
+        for (s in syms) {
+            let id = t.ids.get(s).or(-1);
+            if (id >= 0) {
+                result.push(id);
+            } else {
+                // not in the vocabulary as a whole: fall back to its single bytes
+                let cps: []int;
+                let offs: []int;
+                utf8_decode(s, &cps, &offs);
+                for (j, len(cps)) {
+                    let one = t.ids.get(s.substring(offs[j], offs[j + 1] - offs[j])).or(-1);
+                    if (one >= 0) { result.push(one); }
+                }
+            }
+        }
+    }
+    if (len(t.cache) < 200000) { t.cache[piece] = result; }
+    for (id in result) { out.push(id); }
+}
+
+// Encodes text. Special tokens written in the text (<|im_start|> ...) become
+// their ids when `specials` is true.
+fn encode(t: *Tokenizer, text: string, specials: bool): []int {
+    let out: []int;
+    let n = len(text);
+    let start = 0;
+    let i = 0;
+    while (i < n) {
+        let hit = -1;
+        if (specials && text[i] == '<') {
+            for (k, len(t.specials)) {
+                let sp = t.specials[k];
+                if (i + len(sp) <= n && text.substring(i, len(sp)) == sp) { hit = k; break; }
+            }
+        }
+        if (hit >= 0) {
+            if (i > start) { encode_plain(t, text.substring(start, i - start), &out); }
+            out.push(t.special_ids[hit]);
+            i += len(t.specials[hit]);
+            start = i;
+        } else {
+            i++;
+        }
+    }
+    if (n > start) { encode_plain(t, text.substring(start, n - start), &out); }
+    return out;
+}
+
+priv fn encode_plain(t: *Tokenizer, text: string, out: *[]int) {
+    for (piece in pre_split(t, text)) { bpe(t, piece, out); }
+}
+
+// ---- decoding ----
+
+// The bytes a token stands for. Control tokens decode to their text.
+fn token_bytes(t: *Tokenizer, id: int): string {
+    if (id < 0 || id >= len(t.vocab)) { return ""; }
+    let s = t.vocab[id];
+    if (t.types[id] == 3 || t.types[id] == 4) { return s; }
+    let cps: []int;
+    let offs: []int;
+    utf8_decode(s, &cps, &offs);
+    let out = "";
+    for (cp in cps) {
+        let b = t.byte_dec.get(cp).or(-1);
+        if (b >= 0) { out += (char)b; } else { out += utf8_encode(cp); }
+    }
+    return out;
+}
+
+fn decode(t: *Tokenizer, ids: []int): string {
+    let s = "";
+    for (id in ids) { s += token_bytes(t, id); }
+    return s;
+}
+
+// Streams decoded text without splitting a UTF-8 character across chunks:
+// bytes are held back until the character they start is complete.
+struct Detok {
+    pending: string;
+}
+
+fn utf8_complete_len(s: string): int {
+    // length of the longest prefix of s that ends on a character boundary
+    let n = len(s);
+    let i = n - 1;
+    let back = 0;
+    while (i >= 0 && back < 4) {
+        let c = (int)s[i] & 255;
+        if ((c & 0xC0) != 0x80) {
+            let need = 1;
+            if (c >= 0xF0) { need = 4; } else if (c >= 0xE0) { need = 3; } else if (c >= 0xC0) { need = 2; }
+            if (n - i >= need) { return n; }
+            return i;
+        }
+        i--;
+        back++;
+    }
+    return n;
+}
+
+fn detok_push(t: *Tokenizer, d: *Detok, id: int): string {
+    d.pending += token_bytes(t, id);
+    let k = utf8_complete_len(d.pending);
+    let out = d.pending.substring(0, k);
+    d.pending = d.pending.substring(k, -1);
+    return out;
+}

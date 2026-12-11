@@ -1,0 +1,41 @@
+#version 450
+// Quantizes activations for the int8 matrix shader (mmq.comp): each block of
+// 32 floats becomes 32 int8 values (8 packed words in Q) and (d, d * sum(q))
+// in D, so that x ~= d * q.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 1) writeonly buffer Q { uvec4 q4[]; };
+layout(std430, binding = 2) writeonly buffer D { vec2 ds[]; };
+
+layout(push_constant) uniform PC {
+    uint x_off;     // floats, multiple of 4
+    uint n_blocks;  // n_tok * cols / 32
+} pc;
+
+uint pack4(vec4 v, float id, inout int s) {
+    ivec4 q = ivec4(round(v * id));
+    s += q.x + q.y + q.z + q.w;
+    return (uint(q.x) & 0xFFu) | ((uint(q.y) & 0xFFu) << 8) | ((uint(q.z) & 0xFFu) << 16) | (uint(q.w) << 24);
+}
+
+void main() {
+    uint b = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 256u;
+    if (b >= pc.n_blocks) return;
+    uint xi = (pc.x_off >> 2) + b * 8u;
+    vec4 v[8];
+    float amax = 0.0;
+    for (uint i = 0u; i < 8u; i++) {
+        v[i] = x4[xi + i];
+        vec4 a = abs(v[i]);
+        amax = max(amax, max(max(a.x, a.y), max(a.z, a.w)));
+    }
+    float d = amax / 127.0;
+    float id = d > 0.0 ? 1.0 / d : 0.0;
+    int s = 0;
+    uvec4 lo = uvec4(pack4(v[0], id, s), pack4(v[1], id, s), pack4(v[2], id, s), pack4(v[3], id, s));
+    uvec4 hi = uvec4(pack4(v[4], id, s), pack4(v[5], id, s), pack4(v[6], id, s), pack4(v[7], id, s));
+    q4[b * 2u] = lo;
+    q4[b * 2u + 1u] = hi;
+    ds[b] = vec2(d, d * float(s));
+}

@@ -1,0 +1,16 @@
+#version 450
+// Elementwise ops. op 0: a += b   op 1: a = silu(a) * b   op 2: a[r][i] += b[i] (bias, period n)
+//                  op 3: a = b (copy)
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer A { float a[]; };
+layout(std430, binding = 1) readonly buffer B { float b[]; };
+layout(push_constant) uniform PC { uint op; uint count; uint a_off; uint b_off; uint period; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * 65535u * 256u;
+    if (i >= pc.count) return;
+    uint ai = pc.a_off + i;
+    if (pc.op == 0u) a[ai] += b[pc.b_off + i];
+    else if (pc.op == 1u) { float g = a[ai]; a[ai] = g / (1.0 + exp(-g)) * b[pc.b_off + i]; }
+    else if (pc.op == 2u) a[ai] += b[pc.b_off + (i % pc.period)];
+    else a[ai] = b[pc.b_off + i];
+}

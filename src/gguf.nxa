@@ -1,0 +1,252 @@
+// GGUF reader: maps the file and indexes its metadata and tensors.
+// Nothing is copied: tensor data stays in the mapping and is paged in by the OS
+// as the model touches it.
+
+#include "native/strata_native.h"
+
+struct Tensor {
+    name: string;
+    type: int;
+    dims: []long;
+    n_elems: long;
+    offset: long;          // from the start of the data section
+    data: *unsigned char;  // into the mapping
+    bytes: long;
+}
+
+struct Gguf {
+    path: string;
+    base: *unsigned char;
+    size: long;
+    version: int;
+    alignment: long = 32;
+    data_off: long;
+    strs: map[string]string;
+    ints: map[string]long;
+    floats: map[string]float;
+    str_arrays: map[string][]string;
+    int_arrays: map[string][]int;
+    float_arrays: map[string][]float;
+    tensors: []Tensor;
+    index: map[string]int;
+}
+
+priv struct Reader {
+    base: *unsigned char;
+    size: long;
+    off: long;
+    bad: bool;
+}
+
+priv fn need(r: *Reader, n: long): bool {
+    if (r.off + n > r.size) { r.bad = true; return false; }
+    return true;
+}
+
+priv fn u8(r: *Reader): int {
+    if (!need(r, 1)) { return 0; }
+    let v = st_rd_u8(r.base, r.off);
+    r.off += 1;
+    return v;
+}
+
+priv fn u32(r: *Reader): long {
+    if (!need(r, 4)) { return 0; }
+    let v: long = (long)st_rd_u32(r.base, r.off);
+    r.off += 4;
+    return v;
+}
+
+priv fn i32(r: *Reader): long {
+    if (!need(r, 4)) { return 0; }
+    let v: long = (long)st_rd_i32(r.base, r.off);
+    r.off += 4;
+    return v;
+}
+
+priv fn u64(r: *Reader): long {
+    if (!need(r, 8)) { return 0; }
+    let v: long = st_rd_i64(r.base, r.off);
+    r.off += 8;
+    return v;
+}
+
+priv fn f32(r: *Reader): float {
+    if (!need(r, 4)) { return 0.0; }
+    let v: float = (float)st_rd_f32(r.base, r.off);
+    r.off += 4;
+    return v;
+}
+
+priv fn f64(r: *Reader): float {
+    if (!need(r, 8)) { return 0.0; }
+    let v: float = st_rd_f64(r.base, r.off);
+    r.off += 8;
+    return v;
+}
+
+priv fn str(r: *Reader): string {
+    let n = u64(r);
+    if (n < 0 || !need(r, n)) { r.bad = true; return ""; }
+    let s = "";
+    let p: *unsigned char = r.base + r.off;
+    for (i, (int)n) { s += (char)p[i]; }
+    r.off += n;
+    return s;
+}
+
+// Reads one scalar of a metadata type as an integer (ints, bools).
+priv fn scalar_int(r: *Reader, t: int): long {
+    if (t == 0) { return (long)u8(r); }
+    if (t == 1) { let v = u8(r); if (v >= 128) { return (long)(v - 256); } return (long)v; }
+    if (t == 2) { let a = u8(r); let b = u8(r); return (long)(a | (b << 8)); }
+    if (t == 3) { let a = u8(r); let b = u8(r); let v = a | (b << 8); if (v >= 32768) { return (long)(v - 65536); } return (long)v; }
+    if (t == 4) { return u32(r); }
+    if (t == 5) { return i32(r); }
+    if (t == 7) { return (long)u8(r); }
+    if (t == 10 || t == 11) { return u64(r); }
+    return 0;
+}
+
+priv fn skip_value(r: *Reader, t: int) {
+    if (t == 0 || t == 1 || t == 7) { r.off += 1; return; }
+    if (t == 2 || t == 3) { r.off += 2; return; }
+    if (t == 4 || t == 5 || t == 6) { r.off += 4; return; }
+    if (t == 10 || t == 11 || t == 12) { r.off += 8; return; }
+    if (t == 8) { let n = u64(r); r.off += n; return; }
+    if (t == 9) {
+        let et = (int)u32(r);
+        let n = u64(r);
+        for (i, (int)n) { skip_value(r, et); }
+    }
+}
+
+fn open(path: string): Result[Gguf] {
+    let base: *unsigned char = st_map(path);
+    if (base == null) { return err("cannot open " + path); }
+    let g = Gguf { path: path, base: base, size: st_map_size(base) };
+    let r = Reader { base: base, size: g.size, off: 0 };
+    let magic = u32(&r);
+    if (magic != 0x46554747) { st_unmap(base); return err(path + " is not a GGUF file"); }
+    g.version = (int)u32(&r);
+    if (g.version < 2 || g.version > 3) { st_unmap(base); return err(f"unsupported GGUF version {g.version}"); }
+    let n_tensors = u64(&r);
+    let n_kv = u64(&r);
+
+    for (i, (int)n_kv) {
+        let key = str(&r);
+        let t = (int)u32(&r);
+        if (r.bad) { break; }
+        if (t == 8) {
+            g.strs[key] = str(&r);
+        } else if (t == 6) {
+            g.floats[key] = f32(&r);
+        } else if (t == 12) {
+            g.floats[key] = f64(&r);
+        } else if (t == 9) {
+            let et = (int)u32(&r);
+            let n = u64(&r);
+            if (et == 8) {
+                let xs: []string;
+                for (j, (int)n) { xs.push(str(&r)); }
+                g.str_arrays[key] = xs;
+            } else if (et == 6) {
+                let xs: []float;
+                for (j, (int)n) { xs.push(f32(&r)); }
+                g.float_arrays[key] = xs;
+            } else if (et == 12) {
+                let xs: []float;
+                for (j, (int)n) { xs.push(f64(&r)); }
+                g.float_arrays[key] = xs;
+            } else if (et == 9) {
+                for (j, (int)n) { skip_value(&r, 9); }
+            } else {
+                let xs: []int;
+                for (j, (int)n) { xs.push((int)scalar_int(&r, et)); }
+                g.int_arrays[key] = xs;
+            }
+        } else {
+            g.ints[key] = scalar_int(&r, t);
+        }
+    }
+    if (r.bad) { st_unmap(base); return err("truncated GGUF metadata"); }
+    if (g.ints.has("general.alignment")) { g.alignment = g.ints["general.alignment"]; }
+
+    for (i, (int)n_tensors) {
+        let t = Tensor { name: str(&r) };
+        let nd = (int)u32(&r);
+        t.n_elems = 1;
+        for (j, nd) {
+            let d = u64(&r);
+            t.dims.push(d);
+            t.n_elems = t.n_elems * d;
+        }
+        t.type = (int)u32(&r);
+        t.offset = u64(&r);
+        g.index[t.name] = len(g.tensors);
+        g.tensors.push(t);
+    }
+    if (r.bad) { st_unmap(base); return err("truncated GGUF tensor table"); }
+
+    let a = g.alignment;
+    g.data_off = ((r.off + a - 1) / a) * a;
+    for (i, len(g.tensors)) {
+        let t = &g.tensors[i];
+        let rows: long = t.n_elems / t.dims[0];
+        t.bytes = st_row_bytes(t.type, t.dims[0]) * rows;
+        t.data = base + (g.data_off + t.offset);
+        if (g.data_off + t.offset + t.bytes > g.size) {
+            st_unmap(base);
+            return err("tensor " + t.name + " runs past the end of the file");
+        }
+    }
+    return ok(g);
+}
+
+// Copies all tensor data out of the mapping into private memory and points the
+// tensors at the copy. Mapped file pages stream slower than private memory on
+// Windows; this trades load time for speed. Returns false if memory ran out.
+fn make_private(g: *Gguf): bool {
+    let n = g.size - g.data_off;
+    let mem: *unsigned char = st_load_private(g.base + g.data_off, n);
+    if (mem == null) { return false; }
+    for (i, len(g.tensors)) {
+        g.tensors[i].data = mem + g.tensors[i].offset;
+    }
+    return true;
+}
+
+fn close(g: *Gguf) {
+    if (g.base != null) { st_unmap(g.base); g.base = null; }
+}
+
+fn has(g: *Gguf, name: string): bool { return g.index.has(name); }
+
+fn tensor(g: *Gguf, name: string): Option[Tensor] {
+    if (!g.index.has(name)) { return None; }
+    return Some(g.tensors[g.index[name]]);
+}
+
+fn get_str(g: *Gguf, key: string, def: string): string {
+    if (g.strs.has(key)) { return g.strs[key]; }
+    return def;
+}
+
+fn get_int(g: *Gguf, key: string, def: long): long {
+    if (g.ints.has(key)) { return g.ints[key]; }
+    if (g.floats.has(key)) { return (long)g.floats[key]; }
+    return def;
+}
+
+fn get_float(g: *Gguf, key: string, def: float): float {
+    if (g.floats.has(key)) { return g.floats[key]; }
+    if (g.ints.has(key)) { return (float)g.ints[key]; }
+    return def;
+}
+
+// Total bytes of all tensor data.
+fn weight_bytes(g: *Gguf): long {
+    let total: long = 0;
+    for (t in g.tensors) { total += t.bytes; }
+    return total;
+}

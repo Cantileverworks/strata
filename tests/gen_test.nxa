@@ -1,0 +1,93 @@
+#include <std/io>
+#include <std/file>
+#include "../src/native/strata_native.h"
+#include "../src/native/strata_vk.h"
+#include "../src/gguf.nxa"
+#include "../src/tokenizer.nxa"
+#include "../src/kvcache.nxa"
+#include "../src/model.nxa"
+#include "../src/sampler.nxa"
+
+// usage: gen_test <model.gguf> <raw prompt> <n tokens>   (greedy)
+fn main(args: []string): int {
+    st_threads_init(0);
+    let g = gguf.open(args[1])?;
+    let tk = tokenizer.load(&g)?;
+    let m = model.load(&g)?;
+    if (len(args) > 4) { m.batch = io.parse_int(args[4])?; }
+    let cfg = kvcache.Config { max_ctx: 4096 };
+    // STRATA_NGL: GPU layers (-1 all that fit, 0 CPU only)
+    let ngl = st_env_int("STRATA_NGL", -1);
+    let tg: float = st_now_ms();
+    let r = model.gpu_init(&m, cfg.max_ctx, cfg.page_size, ngl, 256, st_env_int("STRATA_GPU_KV", 0));
+    let tgu: float = st_now_ms() - tg;
+    if (!r.ok()) { io.eprintln("GPU: " + r.error()); }
+    if (m.n_gpu > 0) {
+        let vr = (float)m.g_bytes / 1048576.0;
+        io.eprintln(f"GPU {model.gpu_name()}: {m.n_gpu}/{m.n_layers} layers, head {m.g_head}, {vr:.0} MiB VRAM, upload {tgu:.0} ms, {m.g_cap} tok/submit");
+    }
+    if (m.n_gpu < m.n_layers) {
+        let tl: float = st_now_ms();
+        model.cpu_repack(&m);
+        let trp: float = st_now_ms() - tl;
+        io.eprintln(f"repack CPU weights: {trp:.0} ms");
+    }
+    let kv = kvcache.create(m.n_layers, m.n_kv, m.head_dim, cfg);
+    let prompt = args[2].replace("\\n", "\n");
+    if (prompt.starts_with("@")) { prompt = file.read(prompt.substring(1, -1)); }
+    let n_gen = io.parse_int(args[3])?;
+    let toks = tokenizer.encode(&tk, prompt, true);
+    io.eprintln(f"{m.name}: {m.n_layers} layers, dim {m.dim}, heads {m.n_heads}/{m.n_kv}, prompt {len(toks)} tokens, threads {st_threads_count()}");
+    st_prof_reset();
+    let t0: float = st_now_ms();
+    let okp = model.eval(&m, &kv, toks, false);
+    let l0 = (float)m.logits[0];
+    io.eprintln(f"prompt eval ok={okp} kv.n={kv.n} logit0={l0}");
+    if (!okp) { let e: string = sv_error(); io.eprintln("error: " + e); }
+    st_prof_report();
+    sv_prof_report();
+    let t_prompt: float = st_now_ms() - t0;
+    let sc = sampler.Config { temperature: 0.0, repeat_penalty: 1.0 };
+    let s = sampler.create(sc);
+    let d = tokenizer.Detok {};
+    let out: []int;
+    st_prof_reset();
+    let t1: float = st_now_ms();
+    for (i, n_gen) {
+        if (len(args) > 5) {
+            // top-5 candidates with logits
+            let best: []int;
+            for (k, 5) {
+                let bi = -1;
+                for (v, m.vocab) { if (!best.contains(v) && (bi < 0 || m.logits[v] > m.logits[bi])) { bi = v; } }
+                best.push(bi);
+            }
+            let line = f"[{i}]";
+            for (b in best) {
+                let tb = tokenizer.token_bytes(&tk, b).replace("\n", "\\n");
+                let lv = (float)m.logits[b];
+                line += f" [{tb}]={lv:.3}";
+            }
+            io.eprintln(line);
+        }
+        let id = sampler.sample(&s, m.logits, m.vocab, &kv.tokens);
+        if (tokenizer.is_stop(&tk, id)) { break; }
+        out.push(id);
+        io.print(tokenizer.detok_push(&tk, &d, id));
+        io.flush();
+        let one = [id];
+        model.eval(&m, &kv, one, false);
+    }
+    let t_gen: float = st_now_ms() - t1;
+    st_prof_report();
+    sv_prof_report();
+    io.println("");
+    let tps = (float)len(out) * 1000.0 / t_gen;
+    let pps = (float)len(toks) * 1000.0 / t_prompt;
+    io.eprintln(f"prompt: {len(toks)} tok in {t_prompt:.0} ms ({pps:.1} tok/s); gen: {len(out)} tok in {t_gen:.0} ms ({tps:.2} tok/s)");
+    let strs: []string;
+    for (id in out) { strs.push("" + id); }
+    let joined = strs.join(",");
+    io.eprintln("ids: " + joined);
+    return 0;
+}

@@ -1,0 +1,680 @@
+// Transformer forward pass for the LLaMA family of architectures:
+// llama (LLaMA 2/3, Mistral, ...), qwen2 (Qwen 2/2.5, DeepSeek-R1 distills), qwen3.
+//
+// Weights stay in the GGUF mapping; nothing is converted at load. Prompts are
+// processed in batches (every weight row is read once per batch, not per token),
+// generation one token at a time.
+
+#include "native/strata_native.h"
+#include "native/strata_vk.h"
+#include "gguf.nxa"
+#include "kvcache.nxa"
+
+struct Layer {
+    attn_norm: *float32;
+    wq: *unsigned char;  tq: int;
+    wk: *unsigned char;  tk: int;
+    wv: *unsigned char;  tv: int;
+    wo: *unsigned char;  to: int;
+    bq: *float32;
+    bk: *float32;
+    bv: *float32;
+    q_norm: *float32;
+    k_norm: *float32;
+    ffn_norm: *float32;
+    w_gate: *unsigned char; tg: int;
+    w_up: *unsigned char;   tu: int;
+    w_down: *unsigned char; td: int;
+}
+
+// A layer's weights in VRAM (buffer handles; 0 = absent).
+struct GLayer {
+    attn_norm: long;
+    wq: long; wk: long; wv: long; wo: long;
+    bq: long; bk: long; bv: long;
+    q_norm: long; k_norm: long;
+    ffn_norm: long;
+    w_gate: long; w_up: long; w_down: long;
+}
+
+struct Model {
+    arch: string;
+    name: string;
+    id: string;              // identifies the weights, for session files
+    n_layers: int;
+    dim: int;
+    n_heads: int;
+    n_kv: int;
+    head_dim: int;
+    ffn: int;
+    vocab: int;
+    ctx_train: int;
+    eps: float;
+    rope_theta: float;
+    rope_scale: float = 1.0;  // position multiplier (1 / linear scaling factor)
+    n_rot: int;
+    neox: bool;
+    rope_freqs: *float32;
+    tok_embd: *unsigned char; t_embd: int;
+    out_norm: *float32;
+    output: *unsigned char;   t_out: int;
+    layers: []Layer;
+
+    // scratch for up to `cap` tokens per batch
+    cap: int;
+    x: *float32;
+    xb: *float32;
+    xb2: *float32;
+    q: *float32;
+    k: *float32;
+    v: *float32;
+    att: *float32;
+    hb: *float32;
+    hb2: *float32;
+    logits: *float32;
+    pos: *int;
+    batch: int = 256;
+
+    // timing of the last eval
+    ms_last: float;
+
+    // GPU offload (gpu_init). The first n_gpu layers run on the GPU; the rest,
+    // and the head unless g_head, on the CPU.
+    n_gpu: int;
+    g_head: bool;
+    g: []GLayer;
+    g_out_norm: long;
+    g_output: long;
+    g_cap: int;              // tokens per GPU submit
+    g_x: long; g_xb: long; g_q: long; g_k: long; g_v: long; g_att: long;
+    g_hb: long; g_hb2: long; g_logits: long; g_rope: long; g_tab: long;
+    // K/V in VRAM: f16 pages, one region of g_pages pages per GPU layer. It
+    // mirrors the CPU cache (which stays authoritative for sessions and shifts).
+    g_pool: long;
+    g_pages: int;
+    g_page: int;
+    g_max_ctx: int;
+    g_n: int;                // positions of the CPU cache the pool holds
+    g_epoch: long;
+    g_bytes: long;           // VRAM held
+    g_kv_type: int;          // pool pages: 1 f16, 8 q8_0
+    g_tl_ms: float;          // measured GPU ms per token per layer (for submit sizing)
+    kvh: *float32;           // K/V rows fetched back for the CPU cache
+    rope_tab: *float32;
+}
+
+priv fn f32_tensor(g: *Gguf, name: string): *float32 {
+    if (!gguf.has(g, name)) { return null; }
+    let t = g.tensors[g.index[name]];
+    if (t.type != 0) { return null; }
+    return st_as_f32(t.data);
+}
+
+priv fn need_tensor(g: *Gguf, name: string, rows: long, cols: long): Result[Tensor] {
+    if (!gguf.has(g, name)) { return err("missing tensor " + name); }
+    let t = g.tensors[g.index[name]];
+    if (st_type_ok(t.type) == 0) {
+        let tn: string = st_type_name(t.type);
+        return err(f"tensor {name} has type {tn} ({t.type}), which is not supported");
+    }
+    if (t.dims[0] != cols || (rows > 0 && t.n_elems / t.dims[0] != rows)) {
+        return err(f"tensor {name} has shape {t.dims[0]}x{t.n_elems / t.dims[0]}, expected {cols}x{rows}");
+    }
+    if (cols % (long)st_block_size(t.type) != 0) { return err("tensor " + name + " row is not a whole number of blocks"); }
+    return ok(t);
+}
+
+priv fn need_norm(g: *Gguf, name: string): Result[*float32] {
+    let p = f32_tensor(g, name);
+    if (p == null) { return err("missing or non-F32 norm " + name); }
+    return ok(p);
+}
+
+fn load(g: *Gguf): Result[Model] {
+    let arch = gguf.get_str(g, "general.architecture", "");
+    if (arch != "llama" && arch != "qwen2" && arch != "qwen3" && arch != "mistral") {
+        return err("architecture '" + arch + "' is not supported yet (llama, mistral, qwen2, qwen3)");
+    }
+    let m = Model { arch: arch };
+    m.name = gguf.get_str(g, "general.name", arch);
+    m.n_layers = (int)gguf.get_int(g, arch + ".block_count", 0);
+    m.dim = (int)gguf.get_int(g, arch + ".embedding_length", 0);
+    m.n_heads = (int)gguf.get_int(g, arch + ".attention.head_count", 0);
+    m.n_kv = (int)gguf.get_int(g, arch + ".attention.head_count_kv", (long)m.n_heads);
+    m.ffn = (int)gguf.get_int(g, arch + ".feed_forward_length", 0);
+    m.ctx_train = (int)gguf.get_int(g, arch + ".context_length", 4096);
+    m.eps = gguf.get_float(g, arch + ".attention.layer_norm_rms_epsilon", 0.00001);
+    m.rope_theta = gguf.get_float(g, arch + ".rope.freq_base", 10000.0);
+    if (m.n_layers <= 0 || m.dim <= 0 || m.n_heads <= 0 || m.ffn <= 0) { return err("model metadata is incomplete"); }
+    m.head_dim = (int)gguf.get_int(g, arch + ".attention.key_length", (long)(m.dim / m.n_heads));
+    m.n_rot = (int)gguf.get_int(g, arch + ".rope.dimension_count", (long)m.head_dim);
+    let scaling = gguf.get_str(g, arch + ".rope.scaling.type", "none");
+    if (scaling == "linear") {
+        let f = gguf.get_float(g, arch + ".rope.scaling.factor", 1.0);
+        if (f > 0.0) { m.rope_scale = 1.0 / f; }
+    }
+    m.neox = arch == "qwen2" || arch == "qwen3";
+    m.rope_freqs = f32_tensor(g, "rope_freqs.weight");
+
+    let qdim: long = (long)m.n_heads * m.head_dim;
+    let kvdim: long = (long)m.n_kv * m.head_dim;
+    let dim: long = (long)m.dim;
+    let ffn: long = (long)m.ffn;
+
+    let te = need_tensor(g, "token_embd.weight", 0, dim)?;
+    m.tok_embd = te.data;
+    m.t_embd = te.type;
+    m.vocab = (int)(te.n_elems / te.dims[0]);
+    m.out_norm = need_norm(g, "output_norm.weight")?;
+    if (gguf.has(g, "output.weight")) {
+        let o = need_tensor(g, "output.weight", (long)m.vocab, dim)?;
+        m.output = o.data;
+        m.t_out = o.type;
+    } else {
+        m.output = te.data;   // tied embeddings
+        m.t_out = te.type;
+    }
+
+    for (i, m.n_layers) {
+        let p = f"blk.{i}.";
+        let L = Layer {};
+        L.attn_norm = need_norm(g, p + "attn_norm.weight")?;
+        let wq = need_tensor(g, p + "attn_q.weight", qdim, dim)?;
+        let wk = need_tensor(g, p + "attn_k.weight", kvdim, dim)?;
+        let wv = need_tensor(g, p + "attn_v.weight", kvdim, dim)?;
+        let wo = need_tensor(g, p + "attn_output.weight", dim, qdim)?;
+        L.wq = wq.data; L.tq = wq.type;
+        L.wk = wk.data; L.tk = wk.type;
+        L.wv = wv.data; L.tv = wv.type;
+        L.wo = wo.data; L.to = wo.type;
+        L.bq = f32_tensor(g, p + "attn_q.bias");
+        L.bk = f32_tensor(g, p + "attn_k.bias");
+        L.bv = f32_tensor(g, p + "attn_v.bias");
+        L.q_norm = f32_tensor(g, p + "attn_q_norm.weight");
+        L.k_norm = f32_tensor(g, p + "attn_k_norm.weight");
+        L.ffn_norm = need_norm(g, p + "ffn_norm.weight")?;
+        let wg = need_tensor(g, p + "ffn_gate.weight", ffn, dim)?;
+        let wu = need_tensor(g, p + "ffn_up.weight", ffn, dim)?;
+        let wd = need_tensor(g, p + "ffn_down.weight", dim, ffn)?;
+        L.w_gate = wg.data; L.tg = wg.type;
+        L.w_up = wu.data;   L.tu = wu.type;
+        L.w_down = wd.data; L.td = wd.type;
+        m.layers.push(L);
+    }
+    m.id = f"{m.name}|{arch}|{m.n_layers}x{m.dim}|{m.vocab}|{g.size}";
+    return ok(m);
+}
+
+// Moves the weights of the CPU layers (those past n_gpu) into faster CPU layouts
+// where there is one (st_repack: Q4_K, 8 rows interleaved). Call after gpu_init,
+// which uploads the file layout. The copies take as much RAM as those weights;
+// the mapped file pages they replace are left for the OS to drop.
+fn cpu_repack(m: *Model) {
+    let dim = (long)m.dim;
+    let qdim = (long)m.n_heads * m.head_dim;
+    let kvdim = (long)m.n_kv * m.head_dim;
+    let ffn = (long)m.ffn;
+    for (l, m.n_layers) {
+        if (l >= m.n_gpu) {
+            let L = &m.layers[l];
+            let p: *unsigned char = st_repack(L.wq, L.tq, qdim, dim);
+            if (p != null) { L.wq = p; L.tq = st_repack_type(L.tq); }
+            p = st_repack(L.wk, L.tk, kvdim, dim);
+            if (p != null) { L.wk = p; L.tk = st_repack_type(L.tk); }
+            p = st_repack(L.wv, L.tv, kvdim, dim);
+            if (p != null) { L.wv = p; L.tv = st_repack_type(L.tv); }
+            p = st_repack(L.wo, L.to, dim, qdim);
+            if (p != null) { L.wo = p; L.to = st_repack_type(L.to); }
+            p = st_repack(L.w_gate, L.tg, ffn, dim);
+            if (p != null) { L.w_gate = p; L.tg = st_repack_type(L.tg); }
+            p = st_repack(L.w_up, L.tu, ffn, dim);
+            if (p != null) { L.w_up = p; L.tu = st_repack_type(L.tu); }
+            p = st_repack(L.w_down, L.td, dim, ffn);
+            if (p != null) { L.w_down = p; L.td = st_repack_type(L.td); }
+        }
+    }
+}
+
+priv fn alloc_scratch(m: *Model, n: int) {
+    if (n <= m.cap) { return; }
+    if (m.cap > 0) {
+        st_free_f32(m.x); st_free_f32(m.xb); st_free_f32(m.xb2); st_free_f32(m.q); st_free_f32(m.k);
+        st_free_f32(m.v); st_free_f32(m.att); st_free_f32(m.hb); st_free_f32(m.hb2); st_free_i32(m.pos);
+    } else {
+        m.logits = st_alloc_f32((long)m.vocab);
+    }
+    let N = (long)n;
+    let qdim = (long)m.n_heads * m.head_dim;
+    let kvdim = (long)m.n_kv * m.head_dim;
+    m.x = st_alloc_f32(N * m.dim);
+    m.xb = st_alloc_f32(N * m.dim);
+    m.xb2 = st_alloc_f32(N * m.dim);
+    m.q = st_alloc_f32(N * qdim);
+    m.k = st_alloc_f32(N * kvdim);
+    m.v = st_alloc_f32(N * kvdim);
+    m.att = st_alloc_f32(N * qdim);
+    m.hb = st_alloc_f32(N * m.ffn);
+    m.hb2 = st_alloc_f32(N * m.ffn);
+    m.pos = st_alloc_i32(N);
+    m.cap = n;
+}
+
+// CPU layers [l0, l1) on n tokens of m.x at positions pos0...
+priv fn cpu_layers(m: *Model, kv: *KvCache, n: int, pos0: int, l0: int, l1: int) {
+    let dim = (long)m.dim;
+    let qdim = (long)m.n_heads * m.head_dim;
+    let kvdim = (long)m.n_kv * m.head_dim;
+    let ffn = (long)m.ffn;
+    let neox = 0;
+    if (m.neox) { neox = 1; }
+    let scale: float32 = (float32)(1.0 / math_sqrt((float)m.head_dim));
+    let eps: float32 = (float32)m.eps;
+    let theta: float32 = (float32)m.rope_theta;
+    let fscale: float32 = (float32)m.rope_scale;
+    let l = l0;
+    while (l < l1) {
+        let L = &m.layers[l];
+        // attention
+        st_rmsnorm(m.x, L.attn_norm, m.xb, dim, n, eps);
+        st_matmul(L.wq, L.tq, qdim, dim, m.xb, m.q, n);
+        st_matmul(L.wk, L.tk, kvdim, dim, m.xb, m.k, n);
+        st_matmul(L.wv, L.tv, kvdim, dim, m.xb, m.v, n);
+        if (L.bq != null) { st_add_bias(m.q, L.bq, qdim, n); }
+        if (L.bk != null) { st_add_bias(m.k, L.bk, kvdim, n); }
+        if (L.bv != null) { st_add_bias(m.v, L.bv, kvdim, n); }
+        if (L.q_norm != null) { st_rmsnorm(m.q, L.q_norm, m.q, (long)m.head_dim, n * m.n_heads, eps); }
+        if (L.k_norm != null) { st_rmsnorm(m.k, L.k_norm, m.k, (long)m.head_dim, n * m.n_kv, eps); }
+        st_rope(m.q, n, m.pos, m.n_heads, m.head_dim, m.n_rot, theta, fscale, neox, m.rope_freqs);
+        st_rope(m.k, n, m.pos, m.n_kv, m.head_dim, m.n_rot, theta, fscale, neox, m.rope_freqs);
+        kvcache.write(kv, l, pos0, m.k, m.v, n);
+        st_attention(m.q, m.att, n, m.pos, &kv.pages[l][0], &kv.page_type[0], kv.cfg.page_size,
+                     m.n_heads, m.n_kv, m.head_dim, scale, (float32)0.0);
+        st_matmul(L.wo, L.to, dim, qdim, m.att, m.xb2, n);
+        st_add(m.x, m.xb2, (long)n * dim);
+        // feed-forward
+        st_rmsnorm(m.x, L.ffn_norm, m.xb, dim, n, eps);
+        st_matmul(L.w_gate, L.tg, ffn, dim, m.xb, m.hb, n);
+        st_matmul(L.w_up, L.tu, ffn, dim, m.xb, m.hb2, n);
+        st_silu_mul(m.hb, m.hb2, (long)n * ffn);
+        st_matmul(L.w_down, L.td, dim, ffn, m.hb, m.xb2, n);
+        st_add(m.x, m.xb2, (long)n * dim);
+        l++;
+    }
+}
+
+// Runs one batch of tokens through the network at the cache's current position.
+priv fn forward(m: *Model, kv: *KvCache, toks: []int, from: int, n: int, want_logits: bool): bool {
+    alloc_scratch(m, n);
+    let dim = (long)m.dim;
+    let pos0 = kv.n;
+    for (t, n) {
+        st_get_row(m.tok_embd, m.t_embd, dim, (long)toks[from + t], m.x + (long)t * dim);
+        m.pos[t] = pos0 + t;
+    }
+    kvcache.ensure(kv, pos0 + n);
+    let head_done = false;
+    if (m.n_gpu > 0) {
+        if (!gpu_layers(m, kv, n, pos0, want_logits)) { return false; }
+        head_done = m.g_head;
+    }
+    cpu_layers(m, kv, n, pos0, m.n_gpu, m.n_layers);
+    if (want_logits && !head_done) {
+        let eps: float32 = (float32)m.eps;
+        st_rmsnorm(m.x + (long)(n - 1) * dim, m.out_norm, m.xb, dim, 1, eps);
+        st_matmul(m.output, m.t_out, (long)m.vocab, dim, m.xb, m.logits, 1);
+    }
+    kv.n = pos0 + n;
+    for (t, n) { kv.tokens.push(toks[from + t]); }
+    if (m.n_gpu > 0) { m.g_n = kv.n; }
+    return true;
+}
+
+// ---- GPU ----
+
+priv fn g_weights(m: *Model, p: *unsigned char, type: int, rows: long, cols: long): long {
+    let h: long = sv_upload_weights(p, type, rows, cols);
+    m.g_bytes += sv_weight_bytes(type, rows, cols);
+    return h;
+}
+
+priv fn g_vec(m: *Model, p: *float32, n: long): long {
+    if (p == null) { return 0; }
+    let h: long = sv_alloc(n * 4);
+    if (h != 0) { sv_write_f32(h, 0, p, n); m.g_bytes += n * 4; }
+    return h;
+}
+
+priv fn g_buf(m: *Model, floats: long): long {
+    let h: long = sv_alloc(floats * 4);
+    m.g_bytes += floats * 4;
+    return h;
+}
+
+// VRAM one layer's weights take.
+priv fn g_layer_bytes(m: *Model, l: int): long {
+    let L = &m.layers[l];
+    let dim = (long)m.dim;
+    let qdim = (long)m.n_heads * m.head_dim;
+    let kvdim = (long)m.n_kv * m.head_dim;
+    let ffn = (long)m.ffn;
+    let b: long = sv_weight_bytes(L.tq, qdim, dim) + sv_weight_bytes(L.tk, kvdim, dim) + sv_weight_bytes(L.tv, kvdim, dim);
+    b += sv_weight_bytes(L.to, dim, qdim) + sv_weight_bytes(L.tg, ffn, dim) + sv_weight_bytes(L.tu, ffn, dim);
+    b += sv_weight_bytes(L.td, dim, ffn);
+    return b + (dim * 2 + qdim + kvdim * 2 + (long)m.head_dim * 2) * 4;
+}
+
+// How a model would sit on the GPU, before anything is uploaded.
+struct GpuPlan {
+    kv_type: int;      // KV pool pages: 1 f16, 8 q8_0
+    layers: int;       // layers that fit (the first ones)
+    head: bool;        // output head too
+    cap: int;          // tokens per submit
+    bytes: long;       // VRAM it takes
+}
+
+// Plans as many layers on the GPU as fit (at most `want`; -1 = all that fit), each
+// with room for a KV pool of max_ctx positions, leaving reserve_mb free. kv_type
+// 1 keeps the pool at f16, 8 at q8_0 (about half), 0 picks: f16 when the whole
+// model fits that way, q8_0 otherwise.
+fn gpu_plan(m: *Model, max_ctx: int, page_size: int, want: int, reserve_mb: int, kv_type: int): Result[GpuPlan] {
+    let kvd = m.n_kv * m.head_dim;
+    if (kv_type == 0) {
+        let f = gpu_plan(m, max_ctx, page_size, want, reserve_mb, 1)?;
+        if ((f.layers == m.n_layers && f.head) || kvd % 64 != 0) { return ok(f); }
+        return gpu_plan(m, max_ctx, page_size, want, reserve_mb, 8);
+    }
+    if (kv_type == 8 && kvd % 64 != 0) { kv_type = 1; }
+    let p = GpuPlan { kv_type: kv_type };
+    if (want == 0) { return ok(p); }
+    if (sv_ready() == 0 && sv_init(-1) == 0) {
+        let e: string = sv_error();
+        return err("no usable GPU: " + e);
+    }
+    let dim = (long)m.dim;
+    let qdim = (long)m.n_heads * m.head_dim;
+    let kvdim = (long)m.n_kv * m.head_dim;
+    let ffn = (long)m.ffn;
+    let vocab = (long)m.vocab;
+
+    // tokens per submit: their K/V rows (all layers) must fit the readback buffer
+    let room: long = sv_stage_room() - vocab * 4 - 4194304;
+    let per_tok: long = (long)m.n_layers * kvdim * 8 + dim * 4;
+    let cap = m.batch;
+    if ((long)cap * per_tok > room) { cap = (int)(room / per_tok); }
+    if (cap < 1) { cap = 1; }
+    p.cap = cap;
+
+    let pages = (max_ctx + page_size - 1) / page_size;
+    let kv_layer: long = (long)pages * sv_kv_page_bytes(kv_type, page_size, (int)kvdim);
+    let half_rot = (long)(m.n_rot / 2);
+    let C = (long)cap;
+    let scratch: long = (C * (dim * 2 + qdim * 2 + kvdim * 2 + ffn * 2) + vocab + C * half_rot * 2) * 4;
+    let head: long = sv_weight_bytes(m.t_out, vocab, dim) + dim * 4;
+
+    let free: long = sv_vram_free() - (long)reserve_mb * 1048576 - scratch;
+    let used: long = 0;
+    while (p.layers < m.n_layers && (want < 0 || p.layers < want)) {
+        let need: long = g_layer_bytes(m, p.layers) + kv_layer;
+        if (used + need > free) { break; }
+        used += need;
+        p.layers++;
+    }
+    p.head = p.layers == m.n_layers && used + head <= free;
+    p.bytes = used + scratch;
+    if (p.head) { p.bytes += head; }
+    return ok(p);
+}
+
+// Puts the planned layers (gpu_plan) on the GPU. Returns the layer count: 0 when
+// there is no usable GPU or nothing fits, and the model then stays on the CPU.
+fn gpu_init(m: *Model, max_ctx: int, page_size: int, want: int, reserve_mb: int, kv_type: int): Result[int] {
+    let p = gpu_plan(m, max_ctx, page_size, want, reserve_mb, kv_type)?;
+    if (p.layers == 0) {
+        if (sv_ready() != 0) { sv_shutdown(); }
+        return ok(0);
+    }
+    let n = p.layers;
+    let cap = p.cap;
+    m.g_head = p.head;
+    let dim = (long)m.dim;
+    let qdim = (long)m.n_heads * m.head_dim;
+    let kvdim = (long)m.n_kv * m.head_dim;
+    let ffn = (long)m.ffn;
+    let vocab = (long)m.vocab;
+    let pages = (max_ctx + page_size - 1) / page_size;
+    m.g_kv_type = p.kv_type;
+    let kv_layer: long = (long)pages * sv_kv_page_bytes(p.kv_type, page_size, (int)kvdim);
+    let half_rot = (long)(m.n_rot / 2);
+    let C = (long)cap;
+
+    m.g_cap = cap;
+    m.g_x = g_buf(m, C * dim);
+    m.g_xb = g_buf(m, C * dim);
+    m.g_q = g_buf(m, C * qdim);
+    m.g_att = g_buf(m, C * qdim);
+    m.g_k = g_buf(m, C * kvdim);
+    m.g_v = g_buf(m, C * kvdim);
+    m.g_hb = g_buf(m, C * ffn);
+    m.g_hb2 = g_buf(m, C * ffn);
+    m.g_logits = g_buf(m, vocab);
+    m.g_rope = g_buf(m, C * half_rot * 2);
+    m.g_pages = pages;
+    m.g_page = page_size;
+    m.g_max_ctx = pages * page_size;
+    m.g_pool = sv_alloc(kv_layer * (long)n);
+    m.g_bytes += kv_layer * (long)n;
+    let tab: *int = st_alloc_i32((long)n * pages);
+    for (i, n * pages) { tab[i] = i; }
+    m.g_tab = sv_alloc((long)n * pages * 4);
+    sv_write_i32(m.g_tab, 0, tab, (long)n * pages);
+    st_free_i32(tab);
+    if (m.g_x == 0 || m.g_hb2 == 0 || m.g_rope == 0 || m.g_pool == 0 || m.g_tab == 0) {
+        sv_shutdown();
+        return err("out of VRAM for buffers");
+    }
+
+    for (l, n) {
+        let L = &m.layers[l];
+        let G = GLayer {};
+        G.attn_norm = g_vec(m, L.attn_norm, dim);
+        G.wq = g_weights(m, L.wq, L.tq, qdim, dim);
+        G.wk = g_weights(m, L.wk, L.tk, kvdim, dim);
+        G.wv = g_weights(m, L.wv, L.tv, kvdim, dim);
+        G.wo = g_weights(m, L.wo, L.to, dim, qdim);
+        G.bq = g_vec(m, L.bq, qdim);
+        G.bk = g_vec(m, L.bk, kvdim);
+        G.bv = g_vec(m, L.bv, kvdim);
+        G.q_norm = g_vec(m, L.q_norm, (long)m.head_dim);
+        G.k_norm = g_vec(m, L.k_norm, (long)m.head_dim);
+        G.ffn_norm = g_vec(m, L.ffn_norm, dim);
+        G.w_gate = g_weights(m, L.w_gate, L.tg, ffn, dim);
+        G.w_up = g_weights(m, L.w_up, L.tu, ffn, dim);
+        G.w_down = g_weights(m, L.w_down, L.td, dim, ffn);
+        if (G.wq == 0 || G.wk == 0 || G.wv == 0 || G.wo == 0 || G.w_gate == 0 || G.w_up == 0 || G.w_down == 0 || G.attn_norm == 0 || G.ffn_norm == 0) {
+            sv_shutdown();
+            return err(f"out of VRAM uploading layer {l}");
+        }
+        m.g.push(G);
+        st_progress_as("loading onto the GPU", (l + 1) * 100 / n, l + 1, n);
+    }
+    st_progress_clear();
+    if (m.g_head) {
+        m.g_out_norm = g_vec(m, m.out_norm, dim);
+        m.g_output = g_weights(m, m.output, m.t_out, vocab, dim);
+        if (m.g_output == 0) { m.g_head = false; }
+    }
+    m.kvh = st_alloc_f32((long)n * 2 * C * kvdim);
+    m.rope_tab = st_alloc_f32(C * half_rot * 2);
+    m.n_gpu = n;
+    m.g_n = 0;
+    m.g_epoch = -1;
+    return ok(n);
+}
+
+// Brings the VRAM pool up to date with the CPU cache (after a context shift, a
+// truncation or a restored session).
+priv fn gpu_sync(m: *Model, kv: *KvCache): bool {
+    if (kv.epoch != m.g_epoch) {
+        if (kv.prev_epoch == m.g_epoch) {
+            if (m.g_n > kv.stable) { m.g_n = kv.stable; }
+        } else {
+            m.g_n = 0;
+        }
+        m.g_epoch = kv.epoch;
+    }
+    if (m.g_n > kv.n) { m.g_n = kv.n; }
+    let kvdim = (long)m.n_kv * m.head_dim;
+    let C = (long)m.g_cap;
+    while (m.g_n < kv.n) {
+        let c = kv.n - m.g_n;
+        if (c > m.g_cap) { c = m.g_cap; }
+        sv_begin();
+        for (l, m.n_gpu) {
+            let pk: *float32 = m.kvh + (long)(2 * l) * C * kvdim;
+            let pv: *float32 = pk + C * kvdim;
+            for (t, c) {
+                let rk: *float32 = pk + (long)t * kvdim;
+                let rv: *float32 = pv + (long)t * kvdim;
+                kvcache.read(kv, l, m.g_n + t, rk, rv);
+            }
+            sv_stage_f32(m.g_k, 0, pk, (long)c * kvdim);
+            sv_stage_f32(m.g_v, 0, pv, (long)c * kvdim);
+            sv_kv_store(m.g_k, 0, m.g_v, 0, m.g_pool, m.g_tab, l * m.g_pages, m.g_n, c, m.g_page, (int)kvdim, m.g_kv_type);
+        }
+        if (sv_end() == 0) { return false; }
+        m.g_n += c;
+    }
+    return true;
+}
+
+// Updates the estimate of GPU time per token-layer from the last submit.
+priv fn g_learn(m: *Model, layers: int, n: int) {
+    if (n < 16 || layers < 1) { return; }
+    let ms: float = sv_last_ms();
+    let per: float = ms / (float)(layers * n);
+    if (m.g_tl_ms <= 0.0) { m.g_tl_ms = per; } else { m.g_tl_ms = 0.7 * m.g_tl_ms + 0.3 * per; }
+}
+
+// GPU layers [0, n_gpu) and, with g_head, the head. Leaves m.x (when CPU layers
+// follow) or m.logits filled and the CPU cache written.
+priv fn gpu_layers(m: *Model, kv: *KvCache, n: int, pos0: int, want_logits: bool): bool {
+    if (!gpu_sync(m, kv)) { return false; }
+    let dim = (long)m.dim;
+    let qdim = (long)m.n_heads * m.head_dim;
+    let kvdim = (long)m.n_kv * m.head_dim;
+    let ffn = (long)m.ffn;
+    let N = (long)n;
+    let C = (long)m.g_cap;
+    let neox = 0;
+    if (m.neox) { neox = 1; }
+    let scale: float32 = (float32)(1.0 / math_sqrt((float)m.head_dim));
+    let eps: float32 = (float32)m.eps;
+    let half_rot = (long)(m.n_rot / 2);
+    st_rope_table(m.pos, n, m.n_rot, (float32)m.rope_theta, (float32)m.rope_scale, m.rope_freqs, m.rope_tab);
+
+    sv_begin();
+    sv_stage_f32(m.g_x, 0, m.x, N * dim);
+    sv_stage_f32(m.g_rope, 0, m.rope_tab, N * half_rot * 2);
+    // Work is split into submits of about 40 ms (by the measured cost of a token
+    // through a layer). One long submission can hang the GPU under Windows' GPU
+    // scheduler (seen with ~100 ms ones on a GTX 1660), and short ones keep the
+    // desktop responsive.
+    let per_submit = 256 / n;
+    if (m.g_tl_ms > 0.0) { per_submit = (int)(40.0 / (m.g_tl_ms * (float)n)); }
+    let forced = st_env_int("STRATA_TOKLAYERS", 0);
+    if (forced > 0) { per_submit = forced / n; }
+    if (per_submit < 1) { per_submit = 1; }
+    let chunk0 = 0;
+    for (l, m.n_gpu) {
+        if (l > 0 && l % per_submit == 0) {
+            if (sv_end() == 0) { return false; }
+            g_learn(m, l - chunk0, n);
+            chunk0 = l;
+            sv_begin();
+        }
+        let G = &m.g[l];
+        let tab_off = l * m.g_pages;
+        sv_rmsnorm(m.g_x, 0, G.attn_norm, 0, m.g_xb, 0, m.dim, n, eps);
+        sv_matmul(G.wq, qdim, dim, m.g_xb, 0, m.g_q, 0, n, 0);
+        sv_matmul(G.wk, kvdim, dim, m.g_xb, 0, m.g_k, 0, n, 0);
+        sv_matmul(G.wv, kvdim, dim, m.g_xb, 0, m.g_v, 0, n, 0);
+        if (G.bq != 0) { sv_elt(2, m.g_q, 0, G.bq, 0, N * qdim, (int)qdim); }
+        if (G.bk != 0) { sv_elt(2, m.g_k, 0, G.bk, 0, N * kvdim, (int)kvdim); }
+        if (G.bv != 0) { sv_elt(2, m.g_v, 0, G.bv, 0, N * kvdim, (int)kvdim); }
+        if (G.q_norm != 0) { sv_rmsnorm(m.g_q, 0, G.q_norm, 0, m.g_q, 0, m.head_dim, n * m.n_heads, eps); }
+        if (G.k_norm != 0) { sv_rmsnorm(m.g_k, 0, G.k_norm, 0, m.g_k, 0, m.head_dim, n * m.n_kv, eps); }
+        sv_rope(m.g_q, 0, m.g_rope, n, m.n_heads, m.head_dim, m.n_rot, neox);
+        sv_rope(m.g_k, 0, m.g_rope, n, m.n_kv, m.head_dim, m.n_rot, neox);
+        sv_kv_store(m.g_k, 0, m.g_v, 0, m.g_pool, m.g_tab, tab_off, pos0, n, m.g_page, (int)kvdim, m.g_kv_type);
+        let pk: *float32 = m.kvh + (long)(2 * l) * C * kvdim;
+        let pv: *float32 = pk + C * kvdim;
+        sv_fetch_f32(m.g_k, 0, pk, N * kvdim);
+        sv_fetch_f32(m.g_v, 0, pv, N * kvdim);
+        sv_attention(m.g_q, 0, m.g_att, 0, m.g_pool, m.g_tab, tab_off, pos0, n, m.n_heads, m.n_kv,
+                     m.head_dim, m.g_page, (int)kvdim, scale, m.g_kv_type);
+        sv_matmul(G.wo, dim, qdim, m.g_att, 0, m.g_x, 0, n, 1);
+        sv_rmsnorm(m.g_x, 0, G.ffn_norm, 0, m.g_xb, 0, m.dim, n, eps);
+        sv_matmul(G.w_gate, ffn, dim, m.g_xb, 0, m.g_hb, 0, n, 0);
+        sv_matmul(G.w_up, ffn, dim, m.g_xb, 0, m.g_hb2, 0, n, 0);
+        sv_elt(1, m.g_hb, 0, m.g_hb2, 0, N * ffn, 0);
+        sv_matmul(G.w_down, dim, ffn, m.g_hb, 0, m.g_x, 0, n, 1);
+    }
+    if (m.g_head) {
+        if (want_logits) {
+            sv_rmsnorm(m.g_x, (N - 1) * dim, m.g_out_norm, 0, m.g_xb, 0, m.dim, 1, eps);
+            sv_matmul(m.g_output, (long)m.vocab, dim, m.g_xb, 0, m.g_logits, 0, 1, 0);
+            sv_fetch_f32(m.g_logits, 0, m.logits, (long)m.vocab);
+        }
+    } else {
+        sv_fetch_f32(m.g_x, 0, m.x, N * dim);
+    }
+    if (sv_end() == 0) { return false; }
+    g_learn(m, m.n_gpu - chunk0, n);
+    for (l, m.n_gpu) {
+        let pk: *float32 = m.kvh + (long)(2 * l) * C * kvdim;
+        let pv: *float32 = pk + C * kvdim;
+        kvcache.write(kv, l, pos0, pk, pv, n);
+    }
+    return true;
+}
+
+fn gpu_name(): string {
+    if (sv_ready() == 0) { return ""; }
+    let s: string = sv_device_name();
+    return s;
+}
+
+priv fn math_sqrt(x: float): float {
+    // Newton's method is plenty for one value per batch
+    if (x <= 0.0) { return 0.0; }
+    let r = x;
+    for (i, 40) { r = 0.5 * (r + x / r); }
+    return r;
+}
+
+// Feeds tokens into the cache (in batches) and leaves the logits of the last
+// one in m.logits. With `progress`, long prompts report how far along they are.
+fn eval(m: *Model, kv: *KvCache, toks: []int, progress: bool): bool {
+    let n = len(toks);
+    if (n == 0) { return false; }
+    let t0: float = st_now_ms();
+    let shifted = kvcache.shift_if_needed(kv, n, m.n_rot, m.rope_theta, m.rope_scale, m.neox, m.rope_freqs);
+    if (kv.n + n > kv.cfg.max_ctx) { return false; }
+    if (m.n_gpu > 0 && kv.n + n > m.g_max_ctx) { return false; }
+    let batch = m.batch;
+    if (m.n_gpu > 0) { batch = m.g_cap; }
+    let done = 0;
+    while (done < n) {
+        let b = batch;
+        if (n - done < b) { b = n - done; }
+        if (!forward(m, kv, toks, done, b, done + b == n)) { return false; }
+        done += b;
+        if (progress && n > batch) {
+            let pct = done * 100 / n;
+            st_progress(pct, done, n);
+        }
+    }
+    kvcache.compact(kv);
+    m.ms_last = st_now_ms() - t0;
+    return true;
+}

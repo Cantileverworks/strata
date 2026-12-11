@@ -1,0 +1,23 @@
+#version 450
+// out[r] = x[r] / rms(x[r]) * w   (one workgroup per row; in place is fine)
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer Wt { float wt[]; };
+layout(std430, binding = 2) buffer O { float o[]; };
+layout(push_constant) uniform PC { uint n; uint x_off; uint o_off; uint w_off; float eps; uint has_w; } pc;
+shared float red[256];
+void main() {
+    uint r = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    uint xb = pc.x_off + r * pc.n, ob = pc.o_off + r * pc.n;
+    float s = 0.0;
+    for (uint i = tid; i < pc.n; i += 256u) { float v = x[xb + i]; s += v * v; }
+    red[tid] = s;
+    barrier();
+    for (uint off = 128u; off > 0u; off >>= 1) { if (tid < off) red[tid] += red[tid + off]; barrier(); }
+    float scale = inversesqrt(red[0] / float(pc.n) + pc.eps);
+    for (uint i = tid; i < pc.n; i += 256u) {
+        float v = x[xb + i] * scale;
+        if (pc.has_w != 0u) v *= wt[pc.w_off + i];
+        o[ob + i] = v;
+    }
+}

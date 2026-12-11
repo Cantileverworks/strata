@@ -1,0 +1,129 @@
+# Strata
+
+Run large language models on your own machine, on big GPUs and small ones. Strata is written in [Nexa](../Nexa-Lang), with a C/Vulkan compute layer.
+
+The name comes from how it keeps a conversation's memory (the KV cache): in **strata**, not as one block in VRAM.
+
+| tier | what | where |
+|---|---|---|
+| hot | the most recent tokens (512 by default), f16 | RAM, mirrored on the GPU |
+| cold | older tokens, re-quantized to q8_0 (about half the bytes) | RAM |
+| disk | a saved session's pages, mapped from its `.skv` file | disk; the OS pages them in on demand |
+
+The GPU holds a copy of the active context, at f16, or at q8_0 when VRAM is tight. Chat history itself lives in RAM and on disk, so a long conversation does not cost VRAM, and a saved session resumes immediately without recomputing its context.
+
+## Features
+
+- **Ollama's models as they are.** Strata accepts an Ollama model name (`qwen2.5-coder:7b`) and reads the GGUF from Ollama's own store, or takes a `.gguf` path.
+- **Any Vulkan GPU** (NVIDIA, AMD, Intel; discrete or integrated). Vulkan loads at run time, so the same binary falls back to the CPU on machines without it.
+- **Full offload where others split.** Strata allocates only what it uses, so a 7B Q4_K_M model fits entirely on a 6 GB card. On the same card at the same context, Ollama keeps 16% of the model on the CPU.
+- **Low-VRAM cards:** as many layers as fit go on the GPU and the rest run on the CPU. `--gpu-kv auto` stores the GPU copy of the context at q8_0 when f16 would push layers off the card.
+- **Sessions:** `strata chat <model> --session work` saves the conversation and its KV cache after every answer and maps them back in on the next run.
+- **Long chats keep their start:** when the context fills, Strata drops whole pages from the middle. The first exchange, including the system prompt, always stays.
+- **CPU path:** AVX2/FMA kernels for every common GGUF quant (Q4_0…Q8_0, Q2_K…Q6_K, F16, BF16), with a thread pool. Q4_K weights of the layers on the CPU are repacked at load, 8 rows interleaved, which speeds up prompts by about 1.4–2×.
+
+Supported architectures: LLaMA 2/3, Mistral, Qwen 2/2.5 (including DeepSeek-R1 distills), and Qwen 3. Chat formats are detected from the model: ChatML, Llama 3, Llama 2, Mistral, Phi-3.
+
+## Usage
+
+```
+strata run qwen2.5-coder:7b "Write a C function that reverses a string."
+strata chat qwen2.5-coder:7b --session work      # resumable conversation
+strata bench qwen2.5-coder:7b                     # prompt and generation speed
+strata info qwen2.5-coder:7b --ctx 32768          # what it is, how it would load here
+strata list                                       # Ollama's models and your sessions
+strata sessions rm work
+```
+
+Common options:
+
+| option | meaning |
+|---|---|
+| `-n N` | tokens to generate (default: until the model stops) |
+| `--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-penalty`, `--seed` | sampling (0.8 / 40 / 0.9 / 0 / 1.1) |
+| `-c N` | context length (4096) |
+| `--system TEXT` | system prompt |
+| `--template chatml\|llama3\|llama2\|mistral\|phi3\|raw`, `--raw` | chat format |
+| `-ngl N` | GPU layers (-1 all that fit, 0 CPU only); `--cpu` |
+| `--gpu-kv auto\|f16\|q8_0` | precision of the context copy in VRAM |
+| `--kv-hot`, `--kv-cold`, `--hot-window` | the RAM tiers (f16 / q8_0 / 512) |
+| `--vram-reserve MB` | VRAM left for the desktop (256) |
+| `-v` | speed and memory after each answer |
+
+In `chat`, use `/stats` for context and memory per tier, `/history`, `/reset`, `/system TEXT`, `"""` to start and end multi-line input, and `/bye`.
+
+## Performance
+
+Measured on a GTX 1660 SUPER (6 GB) with an i7-7700 and 32 GB of RAM, using qwen2.5-coder:7b Q4_K_M, a 4096-token context, and greedy sampling. The comparison is Ollama 0.35 with flash attention and a q8_0 KV cache, which places 84% of the model on the GPU.
+
+| | Ollama | Strata |
+|---|---|---|
+| 11-token prompt: generation | 24.2 tok/s | **35.8 tok/s** |
+| ~500-token prompt: prompt processing | 137.7 tok/s | **414 tok/s** |
+| ~500-token prompt: generation | 25.7 tok/s | **35.7 tok/s** |
+| 2.9k-token prompt: prompt processing | 137.5 tok/s | **234 tok/s** |
+| 2.9k-token prompt: generation | 21.4 tok/s | **27.3 tok/s** |
+| CPU only (`num_gpu 0` / `--cpu`): prompt, generation | **18 / 5.1 tok/s** | 14.9 / 3.7 tok/s |
+
+Ollama's ~500-token figures are for a 489-token prompt; Strata's are from `strata bench` at 512 tokens.
+
+The CPU path is still slower than Ollama's (llama.cpp's) on this machine: about 80% of its prompt speed and 75% of its generation speed. Generation on the CPU is bound by memory bandwidth. Strata reads weights at about 18 GB/s, against roughly 22 GB/s for llama.cpp on the same machine.
+
+On correctness, Strata's greedy output matches Ollama's token for token on short prompts. On long prompts the two diverge only at near-ties between top candidates, around 0.01–0.1 apart in logits. Both paths quantize activations to 8 bits for the matrix products (per 256 values on the CPU, per 32 on the GPU), so they can differ slightly from each other too.
+
+## Building
+
+You need [NexaC](https://github.com/Bobism-2009/Nexa-Lang) 0.1.18 or later, with clang.
+
+```
+NexaC build .            # builds strata.exe from nexapkg.json
+```
+
+The SPIR-V shaders come pre-built in `src/native/vk_shaders.inc`. To change a shader, install the Vulkan SDK (for `glslc`) and run `python tools/build_shaders.py`.
+
+Tests:
+
+```
+cd tests/native
+clang -O2 -w test_kernels.c -o test_kernels && ./test_kernels    # CPU kernels vs scalar reference
+clang -O2 -w test_gpu.c -o test_gpu && ./test_gpu                # every GPU op vs the CPU
+clang -O2 -w bench_gpu.c -o bench_gpu && ./bench_gpu [attn|mm]   # mat-vec bandwidth / attention / int8 vs float matmul
+clang -O2 -w bench_kernels.c -o bench_kernels && ./bench_kernels [threads] [x]   # CPU matmuls; x: Q4_K vs repacked
+cd .. && NexaC gen_test.nxa -o gen_test                         # end-to-end, greedy
+gen_test <model.gguf> <prompt|@file> <n> [batch] [top]           # STRATA_NGL, STRATA_GPU_KV env
+```
+
+## Layout
+
+| file | contents |
+|---|---|
+| `src/strata.nxa` | the CLI: run, chat and sessions, bench, info, list |
+| `src/model.nxa` | the transformer forward pass, CPU and GPU, GPU planning and offload |
+| `src/kvcache.nxa` | the tiered, paged KV cache: compaction, context shift, session save/load |
+| `src/tokenizer.nxa` | byte-level BPE (GPT-2, Llama 3 and Qwen 2 pre-tokenizers), streaming detokenizer |
+| `src/gguf.nxa` | GGUF reader (memory-mapped) |
+| `src/sampler.nxa` | temperature, top-k, top-p, min-p, repetition penalty |
+| `src/chat.nxa` | chat formats |
+| `src/registry.nxa` | Ollama model names to GGUF files |
+| `src/native/strata_native.c` | CPU kernels (AVX2), thread pool, memory mapping, KV pages |
+| `src/native/strata_vk.c` | the Vulkan runtime: device, buffers, weight repacking, recording, dispatch |
+| `shaders/` | compute shaders: mat-vec, int8 and float tiled matmul, activation quantization, RMSNorm, RoPE, KV store (f16/q8_0), flash-decoding and prompt attention |
+
+## How the GPU path works
+
+- At load, weights are uploaded once and repacked to 4-byte-aligned blocks. The CPU computes the embedding row and a RoPE table in double precision.
+- Each batch of tokens is recorded as a few command buffers of about 40 ms each. That size comes from measured timing: it keeps the desktop responsive, and longer single submissions were seen to hang the GPU under Windows.
+- Generation uses mat-vec kernels in which each warp computes 2–4 rows at once, so the activations are loaded once for all of them.
+- Prompts use a tiled matmul with 128×128 tiles. Where the GPU has hardware 8-bit dot products (`VK_KHR_shader_integer_dot_product`, e.g. NVIDIA since Pascal, recent AMD and Intel), activations are first quantized to int8 per 32 values. Weights are unpacked to int8 in shared memory, and each thread multiplies 8 rows × 8 tokens with 4-way dot products. On a GTX 1660 SUPER that is 1.7–2.6× faster than the float kernel, which remains the fallback.
+- Attention for generation follows the flash-decoding pattern. A workgroup handles one KV head and every query head that shares it (GQA), so each K/V row is read once. When the context is long and there are few queries, it is split across workgroups and the partial results are merged.
+- Attention for prompt batches uses a tiled kernel: 64 query rows and 32 positions per step, scores and outputs computed like small matrix products from shared memory, and an online softmax.
+- The CPU cache remains the source of truth. Each batch's new K/V rows are read back (about 114 KB per token for this model) and written into the CPU tiers. That is what makes sessions, compaction and context shift work no matter where the model runs.
+
+## Limitations
+
+- Linux and macOS have code paths, but only Windows has been tested.
+- There is no CUDA or Metal backend; Vulkan covers NVIDIA and AMD.
+- There is no HTTP server yet, and no multimodal models.
+- With partial offload the output head stays on the CPU. On cards where it doesn't fit, that costs about 20 ms per token.
+- Only Q4_K is repacked for the CPU. Q6_K and the other types use the original layout.
+- Environment switches for comparison and debugging: `STRATA_INT8=0` (float prompt matmuls), `STRATA_ATTN_PF=0` (the old attention kernel for prompts), `STRATA_NO_REPACK=1` (no CPU repacking), and `STRATA_VK_DEBUG=2` (GPU time per kernel).

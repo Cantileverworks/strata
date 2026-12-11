@@ -1,0 +1,203 @@
+#version 450
+// Causal attention over the paged f16 KV pool (flash-decoding style).
+//
+// A workgroup takes one KV head and R query rows: the query heads that share that
+// KV head (GQA), for consecutive tokens (row = token * G + head-in-group). So each
+// K/V row is read once for all of them. Positions go by in chunks of C: the K
+// chunk is staged in shared memory with coalesced loads, scores and an online
+// softmax are kept per row, and V is accumulated with one dimension pair per thread.
+//
+// Long contexts are split over n_split workgroups (z); each then writes its
+// unnormalized output with its max and sum to `part`, and attn_merge combines them.
+//
+// Page layout (one layer): page_size K rows then page_size V rows, kv_dim halves each.
+// Built with KVQ8, pages hold q8_0 instead (see kv_store_q8.comp); values are turned
+// back into half pairs as they are staged, so the rest is the same.
+// tab[tab_off + page] is the pool slot holding that logical page.
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x = 128) in;
+
+#define R 16
+#ifndef DMAX
+#define DMAX 128       // head_dim limit; attn_d256 is built with 256
+#endif
+#define C 32           // positions per chunk (= lanes of a warp in the score phase)
+#define RT (R * DMAX / 256)   // most rows a thread accumulates (128 / (DMAX/2) groups)
+
+layout(std430, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, binding = 1) buffer O { float o[]; };
+layout(std430, binding = 2) readonly buffer Pool { uint pool[]; };
+layout(std430, binding = 3) readonly buffer Tab { int tab[]; };
+layout(std430, binding = 4) buffer Part { float part[]; };
+
+layout(push_constant) uniform PC {
+    uint q_off;
+    uint o_off;
+    uint pos0;       // position of query token 0
+    uint n_heads;
+    uint n_kv;
+    uint head_dim;   // <= 256, even
+    uint page_size;
+    uint tab_off;
+    float scale;
+    uint kv_dim;
+    uint n_tok;
+    uint split_len;  // positions per split, a multiple of C
+    uint n_split;
+} pc;
+
+shared float Qs[R][DMAX];
+shared uint Ks[C][DMAX / 2 + 1];
+shared float P[R][C];
+shared float Ms[R], Ls[R], Cr[R];
+shared uint rowb[C];
+#ifdef KVQ8
+shared uint rowp[C];       // q8_0 pages: the page's base and the row within it
+#endif
+
+#ifdef KVQ8
+// Elements e and e+1 (e even) of row r of a q8_0 page at `base`, as a half pair.
+uint q8_pair(uint base, uint r, uint e, uint D, uint ps, bool is_v) {
+    uint qb = base + (is_v ? ps * D / 4u : 0u) + r * (D / 4u);
+    uint sb = base + ps * D / 2u + (is_v ? ps * D / 64u : 0u) + r * (D / 64u);
+    uint w = pool[qb + (e >> 2)] >> (8u * (e & 3u));
+    float d = unpackHalf2x16(pool[sb + (e >> 6)])[(e >> 5) & 1u];
+    float a = float(int(w << 24) >> 24) * d, b = float(int((w >> 8) << 24) >> 24) * d;
+    return packHalf2x16(vec2(a, b));
+}
+#endif
+
+void main() {
+    uint kvh = gl_WorkGroupID.x, blk = gl_WorkGroupID.y, split = gl_WorkGroupID.z;
+    uint tid = gl_LocalInvocationID.x;
+    uint G = pc.n_heads / pc.n_kv;
+    uint hd = pc.head_dim, hp = hd / 2u;
+    uint rows_total = pc.n_tok * G;
+    uint r0 = blk * R;
+
+    for (uint idx = tid; idx < R * hd; idx += 128u) {
+        uint r = idx / hd, d = idx % hd, gr = r0 + r;
+        float v = 0.0;
+        if (gr < rows_total) {
+            uint t = gr / G, h = kvh * G + gr % G;
+            v = q[pc.q_off + (t * pc.n_heads + h) * hd + d] * pc.scale;
+        }
+        Qs[r][d] = v;
+    }
+    if (tid < R) { Ms[tid] = -1e30; Ls[tid] = 0.0; }
+
+    uint gr_last = min(r0 + R, rows_total) - 1u;
+    uint n_max = pc.pos0 + gr_last / G + 1u;              // context of the last row
+    uint j_begin = split * pc.split_len;
+    uint j_end = min(n_max, j_begin + pc.split_len);
+
+    uint row_pairs = pc.kv_dim / 2u;
+#ifdef KVQ8
+    uint D = pc.kv_dim, ps = pc.page_size;
+    uint page_u32 = ps * D / 2u + ps * D / 32u;
+#else
+    uint page_u32 = pc.page_size * pc.kv_dim;
+#endif
+    uint v_skip = pc.page_size * row_pairs;
+    uint NG = 128u / hp;                 // thread groups for the V phase
+    uint dp = tid % hp, grp = tid / hp;
+    float acc0[RT], acc1[RT];
+    [[unroll]] for (uint k = 0u; k < RT; k++) { acc0[k] = 0.0; acc1[k] = 0.0; }
+    barrier();
+
+    for (uint c0 = j_begin; c0 < j_end; c0 += C) {
+        uint cnt = min(C, j_end - c0);
+        if (tid < C) {
+            uint j = min(c0 + tid, j_end - 1u);
+            uint slot = uint(tab[pc.tab_off + j / pc.page_size]);
+#ifdef KVQ8
+            rowb[tid] = slot * page_u32;
+            rowp[tid] = j % pc.page_size;
+#else
+            rowb[tid] = slot * page_u32 + (j % pc.page_size) * row_pairs + kvh * hp;
+#endif
+        }
+        barrier();
+        for (uint idx = tid; idx < C * hp; idx += 128u) {
+            uint j = idx / hp, i = idx % hp;
+#ifdef KVQ8
+            Ks[j][i] = q8_pair(rowb[j], rowp[j], kvh * hd + 2u * i, D, ps, false);
+#else
+            Ks[j][i] = pool[rowb[j] + i];
+#endif
+        }
+        barrier();
+        // scores: lane j of warp rg takes rows rg, rg+4, rg+8, rg+12
+        {
+            uint j = tid & 31u, rg = tid >> 5;
+            [[unroll]] for (uint k = 0u; k < R / 4u; k++) {
+                uint r = rg + 4u * k;
+                float s = 0.0;
+                for (uint i = 0u; i < hp; i++) {
+                    vec2 kk = unpackHalf2x16(Ks[j][i]);
+                    s += Qs[r][2u * i] * kk.x + Qs[r][2u * i + 1u] * kk.y;
+                }
+                uint gr = r0 + r;
+                bool ok = j < cnt && gr < rows_total && c0 + j <= pc.pos0 + gr / G;
+                P[r][j] = ok ? s : -1e30;
+            }
+        }
+        barrier();
+        // online softmax, one thread per row
+        if (tid < R) {
+            uint r = tid;
+            float m = Ms[r], mx = m;
+            [[unroll]] for (uint j = 0u; j < C; j++) mx = max(mx, P[r][j]);
+            float sum = 0.0;
+            [[unroll]] for (uint j = 0u; j < C; j++) {
+                float s = P[r][j];
+                float p = s > -1e29 ? exp(s - mx) : 0.0;
+                P[r][j] = p;
+                sum += p;
+            }
+            float corr = exp(m - mx);
+            Ms[r] = mx;
+            Ls[r] = Ls[r] * corr + sum;
+            Cr[r] = corr;
+        }
+        barrier();
+        if (grp < NG) {
+            [[unroll]] for (uint k = 0u; k < RT; k++) {
+                uint r = grp + NG * k;
+                if (r < R) { acc0[k] *= Cr[r]; acc1[k] *= Cr[r]; }
+            }
+            for (uint j = 0u; j < cnt; j++) {
+#ifdef KVQ8
+                vec2 vv = unpackHalf2x16(q8_pair(rowb[j], rowp[j], kvh * hd + 2u * dp, D, ps, true));
+#else
+                vec2 vv = unpackHalf2x16(pool[rowb[j] + v_skip + dp]);
+#endif
+                [[unroll]] for (uint k = 0u; k < RT; k++) {
+                    uint r = grp + NG * k;
+                    if (r < R) { float p = P[r][j]; acc0[k] += p * vv.x; acc1[k] += p * vv.y; }
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (grp < NG) {
+        [[unroll]] for (uint k = 0u; k < RT; k++) {
+            uint r = grp + NG * k;
+            uint gr = r0 + r;
+            if (r >= R || gr >= rows_total) continue;
+            uint t = gr / G, h = kvh * G + gr % G;
+            if (pc.n_split == 1u) {
+                float inv = 1.0 / Ls[r];
+                uint ob = pc.o_off + (t * pc.n_heads + h) * hd + 2u * dp;
+                o[ob] = acc0[k] * inv;
+                o[ob + 1u] = acc1[k] * inv;
+            } else {
+                uint pb = ((t * pc.n_heads + h) * pc.n_split + split) * (hd + 2u);
+                part[pb + 2u * dp] = acc0[k];
+                part[pb + 2u * dp + 1u] = acc1[k];
+                if (dp == 0u) { part[pb + hd] = Ms[r]; part[pb + hd + 1u] = Ls[r]; }
+            }
+        }
+    }
+}

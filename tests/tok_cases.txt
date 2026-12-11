@@ -1,0 +1,20 @@
+Hello world
+Hello world, it's 2024!
+The quick brown fox jumps over the lazy dog.
+    def foo(x):\n        return x * 2\n
+I'm sure they'll say we've done it, didn't we? You'RE right.
+Привет, как дела? Всё хорошо.
+日本語のテキストを処理します。漢字とひらがな。
+中文测试：你好，世界！123456
+Emoji test 😀🎉 and café naïve résumé
+Numbers: 3.14159, 1,000,000 and 0xFF -42
+<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n
+Tabs\tand   multiple    spaces   \n\n\nnewlines
+x=[i**2 for i in range(10)] # list comprehension
+https://example.com/path?query=1&b=2#frag
+SELECT * FROM users WHERE id = 1;
+   leading spaces and trailing   
+αβγ δεζ ΑΒΓ 1²³ ½ ①②
+a\r\nb\r\n\r\nc
+mixed123abc456 and_snake_case camelCaseWord
+!!!??? ... --- ### *** /// \\

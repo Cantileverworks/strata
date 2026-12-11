@@ -1,0 +1,235 @@
+#version 450
+// Causal attention for prompt batches (many query rows), over the same paged KV
+// pool as attn.comp. A workgroup takes one KV head and R = 64 query rows (the GQA
+// heads of consecutive tokens: row = token * G + head-in-group) and walks the
+// context in chunks of C = 32 positions, like a tiled matrix product:
+//   scores  S = Q K^T   each thread 2 rows x 4 positions, from shared memory
+//   softmax           4 threads per row, online (running max and sum)
+//   output  O += P V    each thread 4 rows x 8 dimensions, kept in registers
+// Q is held as f16 pairs to fit shared memory, and K and V take turns in one
+// buffer; sums are f32. head_dim <= 128.
+// Built with KVQ8, pages hold q8_0 (see kv_store_q8.comp).
+#extension GL_EXT_control_flow_attributes : enable
+#ifndef R
+#define R 64          // query rows per workgroup; 4 R threads
+#endif
+#define T (4u * R)
+layout(local_size_x = 4 * R) in;
+
+#define C 32
+#define DMAX 128
+
+layout(std430, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, binding = 1) buffer O { float o[]; };
+layout(std430, binding = 2) readonly buffer Pool { uint pool[]; };
+layout(std430, binding = 3) readonly buffer Tab { int tab[]; };
+
+layout(push_constant) uniform PC {
+    uint q_off;
+    uint o_off;
+    uint pos0;
+    uint n_heads;
+    uint n_kv;
+    uint head_dim;
+    uint page_size;
+    uint tab_off;
+    float scale;
+    uint kv_dim;
+    uint n_tok;
+} pc;
+
+shared uvec2 Qh[DMAX / 2][R / 2];   // [dim pair][row pair]: 2 rows' (d, d+1) as half pairs
+shared vec4 KV[DMAX * C / 4];       // K as [dim][position quad], then V as [position][dim quad]
+shared vec4 Ps[C][R / 4];           // [position][row quad]
+shared float Red[4 * R];
+shared float Ms[R], Ls[R], Cr[R];
+shared uint rowb[C];
+#ifdef KVQ8
+shared uint rowp[C];
+#endif
+
+#ifdef KVQ8
+vec2 q8_pair(uint base, uint r, uint e, uint D, uint ps, bool is_v) {
+    uint qb = base + (is_v ? ps * D / 4u : 0u) + r * (D / 4u);
+    uint sb = base + ps * D / 2u + (is_v ? ps * D / 64u : 0u) + r * (D / 64u);
+    uint w = pool[qb + (e >> 2)] >> (8u * (e & 3u));
+    float d = unpackHalf2x16(pool[sb + (e >> 6)])[(e >> 5) & 1u];
+    return vec2(float(int(w << 24) >> 24), float(int((w >> 8) << 24) >> 24)) * d;
+}
+#endif
+
+void main() {
+    uint kvh = gl_WorkGroupID.x, blk = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint G = pc.n_heads / pc.n_kv;
+    uint hd = pc.head_dim, hp = hd / 2u;
+    uint rows_total = pc.n_tok * G;
+    uint r0 = blk * R;
+
+    // Q tile, scaled, as half pairs (dims past head_dim are zero)
+    for (uint idx = tid; idx < R * (DMAX / 2); idx += T) {
+        uint r = idx % R, i = idx / R, gr = r0 + r;
+        vec2 v = vec2(0.0);
+        if (gr < rows_total && i < hp) {
+            uint t = gr / G, h = kvh * G + gr % G;
+            uint b = pc.q_off + (t * pc.n_heads + h) * hd + 2u * i;
+            v = vec2(q[b], q[b + 1u]) * pc.scale;
+        }
+        Qh[i][r >> 1][r & 1u] = packHalf2x16(v);
+    }
+    if (tid < R) { Ms[tid] = -1e30; Ls[tid] = 0.0; }
+
+    uint gr_last = min(r0 + R, rows_total) - 1u;
+    uint j_end = pc.pos0 + gr_last / G + 1u;
+    uint row_pairs = pc.kv_dim / 2u;
+#ifdef KVQ8
+    uint D = pc.kv_dim, ps = pc.page_size;
+    uint page_u32 = ps * D / 2u + ps * D / 32u;
+#else
+    uint page_u32 = pc.page_size * pc.kv_dim;
+#endif
+    uint v_skip = pc.page_size * row_pairs;
+
+    // score phase: rows 2*sq, 2*sq+1, positions 4*sc..4*sc+3
+    uint sq = tid % (R / 2u), sc = tid / (R / 2u);
+    // output phase: rows 4*oq.., dims 4*od.. and 64+4*od..
+    uint oq = tid % (R / 4u), od = tid / (R / 4u);
+    vec4 acc[4][2];
+    [[unroll]] for (uint a = 0u; a < 4u; a++) { acc[a][0] = vec4(0.0); acc[a][1] = vec4(0.0); }
+    // first query position of each of my score rows (for the causal mask)
+    uint lim[2];
+    bool row_ok[2];
+    [[unroll]] for (uint a = 0u; a < 2u; a++) {
+        uint gr = r0 + 2u * sq + a;
+        row_ok[a] = gr < rows_total;
+        lim[a] = row_ok[a] ? pc.pos0 + gr / G : 0u;
+    }
+    barrier();
+
+    for (uint c0 = 0u; c0 < j_end; c0 += C) {
+        uint cnt = min(C, j_end - c0);
+        if (tid < C) {
+            uint j = min(c0 + tid, j_end - 1u);
+            uint slot = uint(tab[pc.tab_off + j / pc.page_size]);
+#ifdef KVQ8
+            rowb[tid] = slot * page_u32;
+            rowp[tid] = j % pc.page_size;
+#else
+            rowb[tid] = slot * page_u32 + (j % pc.page_size) * row_pairs + kvh * hp;
+#endif
+        }
+        barrier();
+        // stage K, transposed: a thread takes dims (2i, 2i+1) of 4 positions. The
+        // position quad is XOR-swizzled by i so the transposed writes of
+        // neighbouring threads fall in different banks.
+        for (uint idx = tid; idx < (C / 4u) * (DMAX / 2); idx += T) {
+            uint i = idx % (DMAX / 2), jq = idx / (DMAX / 2);
+            vec4 kx = vec4(0.0), ky = vec4(0.0);
+            if (i < hp) {
+                [[unroll]] for (uint e = 0u; e < 4u; e++) {
+                    uint j = 4u * jq + e;
+#ifdef KVQ8
+                    vec2 kk = q8_pair(rowb[j], rowp[j], kvh * hd + 2u * i, D, ps, false);
+#else
+                    vec2 kk = unpackHalf2x16(pool[rowb[j] + i]);
+#endif
+                    kx[e] = kk.x; ky[e] = kk.y;
+                }
+            }
+            uint sw = jq ^ (i & 7u);
+            KV[(2u * i) * (C / 4u) + sw] = kx;
+            KV[(2u * i + 1u) * (C / 4u) + sw] = ky;
+        }
+        barrier();
+
+        // scores
+        {
+            vec4 s0 = vec4(0.0), s1 = vec4(0.0);
+            for (uint i = 0u; i < hp; i++) {
+                uvec2 qq = Qh[i][sq];
+                uint sw = sc ^ (i & 7u);
+                vec4 k0 = KV[(2u * i) * (C / 4u) + sw], k1 = KV[(2u * i + 1u) * (C / 4u) + sw];
+                vec2 q0 = unpackHalf2x16(qq.x), q1 = unpackHalf2x16(qq.y);
+                s0 += q0.x * k0 + q0.y * k1;
+                s1 += q1.x * k0 + q1.y * k1;
+            }
+            uint p0 = c0 + 4u * sc;
+            [[unroll]] for (uint e = 0u; e < 4u; e++) {
+                bool in_chunk = 4u * sc + e < cnt;
+                uint r = 2u * sq;
+                Ps[4u * sc + e][r >> 2][r & 3u] = in_chunk && row_ok[0] && p0 + e <= lim[0] ? s0[e] : -1e30;
+                Ps[4u * sc + e][(r + 1u) >> 2][(r + 1u) & 3u] = in_chunk && row_ok[1] && p0 + e <= lim[1] ? s1[e] : -1e30;
+            }
+        }
+        barrier();
+
+        // stage V over K
+        for (uint idx = tid; idx < C * (DMAX / 2); idx += T) {
+            uint i = idx % (DMAX / 2), j = idx / (DMAX / 2);
+            vec2 vv = vec2(0.0);
+            if (i < hp) {
+#ifdef KVQ8
+                vv = q8_pair(rowb[j], rowp[j], kvh * hd + 2u * i, D, ps, true);
+#else
+                vv = unpackHalf2x16(pool[rowb[j] + v_skip + i]);
+#endif
+            }
+            KV[j * (DMAX / 4u) + (i >> 1)][(i & 1u) * 2u] = vv.x;
+            KV[j * (DMAX / 4u) + (i >> 1)][(i & 1u) * 2u + 1u] = vv.y;
+        }
+
+        // online softmax: row tid/4, positions (tid%4)*8 ..+7
+        {
+            uint r = tid >> 2, part = tid & 3u;
+            float mx = -1e30;
+            [[unroll]] for (uint j = 0u; j < 8u; j++) mx = max(mx, Ps[part * 8u + j][r >> 2][r & 3u]);
+            Red[tid] = mx;
+            barrier();
+            float m_old = Ms[r];
+            float m_new = max(m_old, max(max(Red[tid & ~3u], Red[(tid & ~3u) + 1u]), max(Red[(tid & ~3u) + 2u], Red[(tid & ~3u) + 3u])));
+            barrier();
+            float sum = 0.0;
+            [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                float sv = Ps[part * 8u + j][r >> 2][r & 3u];
+                float p = sv > -1e29 ? exp(sv - m_new) : 0.0;
+                Ps[part * 8u + j][r >> 2][r & 3u] = p;
+                sum += p;
+            }
+            Red[tid] = sum;
+            barrier();
+            if (part == 0u) {
+                float tot = Red[tid] + Red[tid + 1u] + Red[tid + 2u] + Red[tid + 3u];
+                float corr = exp(m_old - m_new);
+                Ms[r] = m_new;
+                Ls[r] = Ls[r] * corr + tot;
+                Cr[r] = corr;
+            }
+        }
+        barrier();
+
+        // O = O * corr + P V
+        {
+            vec4 cr = vec4(Cr[4u * oq], Cr[4u * oq + 1u], Cr[4u * oq + 2u], Cr[4u * oq + 3u]);
+            [[unroll]] for (uint a = 0u; a < 4u; a++) { acc[a][0] *= cr[a]; acc[a][1] *= cr[a]; }
+            for (uint j = 0u; j < cnt; j++) {
+                vec4 p = Ps[j][oq];
+                vec4 v0 = KV[j * (DMAX / 4u) + od], v1 = KV[j * (DMAX / 4u) + od + 16u];
+                [[unroll]] for (uint a = 0u; a < 4u; a++) { acc[a][0] += p[a] * v0; acc[a][1] += p[a] * v1; }
+            }
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint a = 0u; a < 4u; a++) {
+        uint gr = r0 + 4u * oq + a;
+        if (gr >= rows_total) continue;
+        uint t = gr / G, h = kvh * G + gr % G;
+        float inv = 1.0 / Ls[4u * oq + a];
+        uint ob = pc.o_off + (t * pc.n_heads + h) * hd;
+        uint d0 = 4u * od, d1 = 64u + 4u * od;
+        [[unroll]] for (uint e = 0u; e < 4u; e++) {
+            if (d0 + e < hd) o[ob + d0 + e] = acc[a][0][e] * inv;
+            if (d1 + e < hd) o[ob + d1 + e] = acc[a][1][e] * inv;
+        }
+    }
+}

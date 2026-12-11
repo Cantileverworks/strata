@@ -1,0 +1,24 @@
+#version 450
+// Writes K and V rows (f32) for n_tok tokens into f16 pages of the KV pool.
+// Page layout (one layer): page_size K rows, then page_size V rows, kv_dim halves each.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer K { float k[]; };
+layout(std430, binding = 1) readonly buffer V { float v[]; };
+layout(std430, binding = 2) buffer Pool { uint pool[]; };
+layout(std430, binding = 3) readonly buffer Tab { int tab[]; };
+layout(push_constant) uniform PC { uint k_off; uint v_off; uint pos0; uint n_tok; uint page_size; uint kv_dim; uint tab_off; } pc;
+void main() {
+    uint pairs = pc.kv_dim / 2u;
+    uint i = gl_GlobalInvocationID.x;     // pair within the row
+    uint t = gl_WorkGroupID.y;
+    if (i >= pairs) return;
+    uint p = pc.pos0 + t;
+    uint page = p / pc.page_size, s = p % pc.page_size;
+    uint slot = uint(tab[pc.tab_off + page]);
+    uint page_u32 = pc.page_size * pc.kv_dim;           // (2 * page_size * kv_dim halves) / 2
+    uint kb = slot * page_u32 + s * pairs + i;
+    uint vb = slot * page_u32 + (pc.page_size + s) * pairs + i;
+    uint src = t * pc.kv_dim + 2u * i;
+    pool[kb] = packHalf2x16(vec2(k[pc.k_off + src], k[pc.k_off + src + 1u]));
+    pool[vb] = packHalf2x16(vec2(v[pc.v_off + src], v[pc.v_off + src + 1u]));
+}

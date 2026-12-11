@@ -1,0 +1,199 @@
+#version 450
+// Matrix-vector product for generation: y[t][row] = dot(W[row], x[t]).
+//
+// One warp (32 lanes) computes NR rows together: the activations it loads for a
+// block are reused for all NR rows, so the kernel reads mostly weights, the way
+// a bandwidth-bound mat-vec should. WARPS warps per workgroup, so a workgroup
+// covers WARPS * NR = 4 rows (the dispatch assumes 4). One token per z.
+//
+// Weights use Strata's GPU block layout: GGUF blocks padded to 4-byte alignment.
+//   Q4_K 144 B (9 uvec4)   Q5_K 176 B (11 uvec4)   Q6_K 212 B (53 u32; 2 pad bytes at the end)
+//   Q8_0  36 B (9 u32: f16 d, 2 pad, 32 qs)       Q4_0 20 B (5 u32: f16 d, 2 pad, 16 qs)
+//   F16 / F32 as is
+#extension GL_EXT_control_flow_attributes : enable
+
+#ifndef NR
+#if TYPE == 14 || TYPE == 8
+#define NR 2        // these read enough weight words per x load already
+#else
+#define NR 4
+#endif
+#endif
+#define WARPS (4 / NR)
+layout(local_size_x = 32, local_size_y = WARPS) in;
+
+layout(std430, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, binding = 0) readonly buffer W4 { uvec4 w4[]; };   // same buffer, 16-byte loads
+layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+    uint x_off;      // in floats, multiple of 4
+    uint y_off;      // in floats
+    uint ld;         // y stride (floats) between tokens
+    uint accumulate; // 1: y += result
+} pc;
+
+shared float red[WARPS][NR][32];
+
+vec4 nib4(uint q) { return vec4(q & 0xFu, (q >> 8) & 0xFu, (q >> 16) & 0xFu, (q >> 24) & 0xFu); }
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint wy = gl_LocalInvocationID.y;
+    uint row0 = (gl_WorkGroupID.x * WARPS + wy) * NR;
+    uint t = gl_WorkGroupID.z;
+    uint xb = pc.x_off + t * pc.cols;
+    // rows past the end read the last row and are not written
+    uint rr[NR];
+    [[unroll]] for (uint r = 0u; r < NR; r++) rr[r] = min(row0 + r, pc.rows - 1u);
+    float sum[NR];
+    [[unroll]] for (uint r = 0u; r < NR; r++) sum[r] = 0.0;
+
+#if TYPE == 12 || TYPE == 13
+    // Q4_K / Q5_K: 8 lanes per block, each reading 16 contiguous bytes of qs
+    // (16 values of sub-block 2c from the low nibbles, 16 of 2c+1 from the high).
+#if TYPE == 12
+    const uint BV = 9u;
+    const uint QS = 1u;
+#else
+    const uint BV = 11u;
+    const uint QS = 3u;
+#endif
+    uint nb = pc.cols / 256u;
+    uint jj = lane & 7u;
+    uint c = jj >> 1, half_ = jj & 1u;
+    uint s0 = 2u * c;
+    for (uint b = lane >> 3; b < nb; b += 4u) {
+        uint xo = (xb + b * 256u + c * 64u + half_ * 16u) >> 2;
+        vec4 xa0 = x4[xo], xa1 = x4[xo + 1u], xa2 = x4[xo + 2u], xa3 = x4[xo + 3u];
+        vec4 xc0 = x4[xo + 8u], xc1 = x4[xo + 9u], xc2 = x4[xo + 10u], xc3 = x4[xo + 11u];
+        vec4 sa = xa0 + xa1 + xa2 + xa3, sb = xc0 + xc1 + xc2 + xc3;
+        float xs0 = sa.x + sa.y + sa.z + sa.w, xs1 = sb.x + sb.y + sb.z + sb.w;
+        [[unroll]] for (uint r = 0u; r < NR; r++) {
+            uint blk = (rr[r] * nb + b) * BV;
+            uvec4 hd = w4[blk];
+            uvec4 q = w4[blk + QS + jj];
+            vec2 dm = unpackHalf2x16(hd.x);
+            uint sc0, mn0, sc1, mn1;
+            if (c < 2u) {
+                uint lo = hd.y >> (8u * s0), hi = hd.z >> (8u * s0);
+                sc0 = lo & 63u; sc1 = (lo >> 8) & 63u;
+                mn0 = hi & 63u; mn1 = (hi >> 8) & 63u;
+            } else {
+                uint sh = 8u * (s0 - 4u);
+                uint e = hd.w >> sh, a = hd.y >> sh, m6 = hd.z >> sh;
+                sc0 = (e & 0xFu) | ((a >> 6) & 3u) << 4;
+                sc1 = ((e >> 8) & 0xFu) | ((a >> 14) & 3u) << 4;
+                mn0 = ((e >> 4) & 0xFu) | ((m6 >> 6) & 3u) << 4;
+                mn1 = ((e >> 12) & 0xFu) | ((m6 >> 14) & 3u) << 4;
+            }
+            vec4 lo0 = nib4(q.x), lo1 = nib4(q.y), lo2 = nib4(q.z), lo3 = nib4(q.w);
+            vec4 hi0 = nib4(q.x >> 4), hi1 = nib4(q.y >> 4), hi2 = nib4(q.z >> 4), hi3 = nib4(q.w >> 4);
+#if TYPE == 13
+            uvec4 h = w4[blk + 1u + half_];
+            uvec4 hl = (h >> s0) & 0x01010101u, hh = (h >> (s0 + 1u)) & 0x01010101u;
+            lo0 += 4080.0 * unpackUnorm4x8(hl.x); lo1 += 4080.0 * unpackUnorm4x8(hl.y);
+            lo2 += 4080.0 * unpackUnorm4x8(hl.z); lo3 += 4080.0 * unpackUnorm4x8(hl.w);
+            hi0 += 4080.0 * unpackUnorm4x8(hh.x); hi1 += 4080.0 * unpackUnorm4x8(hh.y);
+            hi2 += 4080.0 * unpackUnorm4x8(hh.z); hi3 += 4080.0 * unpackUnorm4x8(hh.w);
+#endif
+            float acc0 = dot(lo0, xa0) + dot(lo1, xa1) + dot(lo2, xa2) + dot(lo3, xa3);
+            float acc1 = dot(hi0, xc0) + dot(hi1, xc1) + dot(hi2, xc2) + dot(hi3, xc3);
+            sum[r] += dm.x * (float(sc0) * acc0 + float(sc1) * acc1) - dm.y * (float(mn0) * xs0 + float(mn1) * xs1);
+        }
+    }
+#elif TYPE == 14
+    // Q6_K: 16 lanes per block, 2 blocks per step. Lane (n, p) reads ql words 16n+p
+    // and 16n+8+p and qh word 32+8n+p: 4 values at l = 4p.. in each of 4 groups.
+    uint nb = pc.cols / 256u;
+    uint g = lane & 15u;
+    uint n = g >> 3, p = g & 7u;
+    uint sh = 8u * (p >> 2);
+    for (uint b = lane >> 4; b < nb; b += 2u) {
+        uint xo = (xb + b * 256u + n * 128u + p * 4u) >> 2;
+        vec4 x1 = x4[xo], x2 = x4[xo + 8u], x3 = x4[xo + 16u], x4v = x4[xo + 24u];
+        [[unroll]] for (uint r = 0u; r < NR; r++) {
+            uint base = (rr[r] * nb + b) * 53u;
+            uint qa = w[base + 16u * n + p];
+            uint qb2 = w[base + 16u * n + 8u + p];
+            uint qh = w[base + 32u + 8u * n + p];
+            uint sw0 = w[base + 48u + 2u * n], sw1 = w[base + 49u + 2u * n];
+            float d = unpackHalf2x16(w[base + 52u]).x;
+            float s1 = float(int(sw0 << (24u - sh)) >> 24);
+            float s2 = float(int(sw0 << (8u - sh)) >> 24);
+            float s3 = float(int(sw1 << (24u - sh)) >> 24);
+            float s4 = float(int(sw1 << (8u - sh)) >> 24);
+            vec4 v1 = vec4(uvec4(qa, qa >> 8, qa >> 16, qa >> 24) & 0xFu | (uvec4(qh, qh >> 8, qh >> 16, qh >> 24) & 3u) << 4) - 32.0;
+            vec4 v2 = vec4(uvec4(qb2, qb2 >> 8, qb2 >> 16, qb2 >> 24) & 0xFu | (uvec4(qh >> 2, qh >> 10, qh >> 18, qh >> 26) & 3u) << 4) - 32.0;
+            vec4 v3 = vec4(uvec4(qa >> 4, qa >> 12, qa >> 20, qa >> 28) & 0xFu | (uvec4(qh >> 4, qh >> 12, qh >> 20, qh >> 28) & 3u) << 4) - 32.0;
+            vec4 v4 = vec4(uvec4(qb2 >> 4, qb2 >> 12, qb2 >> 20, qb2 >> 28) & 0xFu | (uvec4(qh >> 6, qh >> 14, qh >> 22, qh >> 30) & 3u) << 4) - 32.0;
+            sum[r] += d * (s1 * dot(v1, x1) + s2 * dot(v2, x2) + s3 * dot(v3, x3) + s4 * dot(v4, x4v));
+        }
+    }
+#elif TYPE == 8
+    // Q8_0: 8 lanes per block, one qs word each; 4 blocks per step
+    uint nb = pc.cols / 32u;
+    uint k = lane & 7u;
+    for (uint b = lane >> 3; b < nb; b += 4u) {
+        vec4 xv = x4[(xb + b * 32u + k * 4u) >> 2];
+        [[unroll]] for (uint r = 0u; r < NR; r++) {
+            uint base = (rr[r] * nb + b) * 9u;
+            float d = unpackHalf2x16(w[base]).x;
+            int q = int(w[base + 1u + k]);
+            vec4 qv = vec4(bitfieldExtract(q, 0, 8), bitfieldExtract(q, 8, 8), bitfieldExtract(q, 16, 8), bitfieldExtract(q, 24, 8));
+            sum[r] += d * dot(qv, xv);
+        }
+    }
+#elif TYPE == 2
+    // Q4_0: 4 lanes per block, one qs word each (values 4k.. and 16+4k..); 8 blocks per step
+    uint nb = pc.cols / 32u;
+    uint k = lane & 3u;
+    for (uint b = lane >> 2; b < nb; b += 8u) {
+        uint xo = (xb + b * 32u + k * 4u) >> 2;
+        vec4 xa = x4[xo], xc = x4[xo + 4u];
+        [[unroll]] for (uint r = 0u; r < NR; r++) {
+            uint base = (rr[r] * nb + b) * 5u;
+            float d = unpackHalf2x16(w[base]).x;
+            uint q = w[base + 1u + k];
+            sum[r] += d * (dot(nib4(q) - 8.0, xa) + dot(nib4(q >> 4) - 8.0, xc));
+        }
+    }
+#elif TYPE == 1
+    // F16: each lane takes 8 values (one uvec4) per step
+    uint n8 = pc.cols / 8u;
+    for (uint cc = lane; cc < n8; cc += 32u) {
+        vec4 xa = x4[(xb >> 2) + cc * 2u], xc = x4[(xb >> 2) + cc * 2u + 1u];
+        [[unroll]] for (uint r = 0u; r < NR; r++) {
+            uvec4 q = w4[rr[r] * n8 + cc];
+            sum[r] += dot(vec4(unpackHalf2x16(q.x), unpackHalf2x16(q.y)), xa) + dot(vec4(unpackHalf2x16(q.z), unpackHalf2x16(q.w)), xc);
+        }
+    }
+#else
+    // F32
+    uint n4 = pc.cols / 4u;
+    for (uint cc = lane; cc < n4; cc += 32u) {
+        vec4 xv = x4[(xb >> 2) + cc];
+        [[unroll]] for (uint r = 0u; r < NR; r++) sum[r] += dot(uintBitsToFloat(w4[rr[r] * n4 + cc]), xv);
+    }
+#endif
+
+    [[unroll]] for (uint r = 0u; r < NR; r++) red[wy][r][lane] = sum[r];
+    barrier();
+    [[unroll]] for (uint off = 16u; off > 0u; off >>= 1) {
+        if (lane < off) {
+            [[unroll]] for (uint r = 0u; r < NR; r++) red[wy][r][lane] += red[wy][r][lane + off];
+        }
+        barrier();
+    }
+    if (lane < NR) {
+        uint row = row0 + lane;
+        if (row < pc.rows) {
+            uint o = pc.y_off + t * pc.ld + row;
+            if (pc.accumulate != 0u) y[o] += red[wy][lane][0];
+            else y[o] = red[wy][lane][0];
+        }
+    }
+}

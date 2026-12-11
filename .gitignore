@@ -1,0 +1,11 @@
+# build output
+*.exe
+*.pdb
+*.obj
+*.o
+.nexa/
+
+# scratch output from test runs
+tests/err.txt
+tests/out.txt
+tests/tok_out.txt

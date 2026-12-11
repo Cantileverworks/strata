@@ -1,0 +1,188 @@
+#version 450
+// Matrix-matrix product with 8-bit integer dot products, for prompt processing:
+// Y[t][row] = dot(W[row], X[t]) with X quantized by quant_act.comp.
+//
+// Per 32-wide k step, the weight tile (128 rows) is unpacked to int8 in shared
+// memory with one scale per 16 values (Q6_K) or per 32 (the rest) and, for
+// Q4_K / Q5_K, a min; the activation tile (128 tokens) is copied as int8 with
+// its (d, d * sum) pair. Each thread then makes 8 rows x 8 tokens with 4-wide
+// int8 dot products (dp4a). Rows of a thread are tx + 16 i and tokens ty + 16 j,
+// so neighbouring threads read neighbouring shared words (no bank conflicts) and
+// write neighbouring outputs.
+//
+// A weight value is d * q - m: dot = d * dx * sum(q * qx) - m * dx * sum(qx).
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_integer_dot_product : require
+
+#define BM 128
+#define BN 128
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, binding = 1) readonly buffer XQ { uvec4 xq[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+layout(std430, binding = 3) readonly buffer XD { vec2 xd[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+    uint tok_base;   // first token of this dispatch within the quantized X
+    uint y_off;
+    uint ld;
+    uint accumulate;
+    uint n_tok;      // tokens in this dispatch
+} pc;
+
+#if TYPE == 14
+#define SPLIT 1      // two scales per 32 values
+#endif
+#if TYPE == 12 || TYPE == 13
+#define HAS_MIN 1
+#endif
+
+shared uvec4 Wq[2][BM];
+shared vec2 Wd[BM];
+#ifdef HAS_MIN
+shared float Wm[BM];
+#endif
+shared uvec4 Xq[2][BN];
+shared vec2 Xs[BN];
+
+uint byte_at(uint base_u32, uint byte_index) {
+    return (w[base_u32 + (byte_index >> 2)] >> ((byte_index & 3u) * 8u)) & 0xFFu;
+}
+
+// bytes of q (each < 128) minus c (each <= 64), without borrows between bytes
+uint sub_bytes(uint q, uint c) { return ((q | 0x80808080u) - c) ^ 0x80808080u; }
+
+// 16 int8 weights of row r, 32-block kb, half h; writes this half's scale (and the min)
+uvec4 load_w(uint r, uint kb, uint h, uint lr) {
+    uvec4 q;
+#if TYPE == 12 || TYPE == 13
+#if TYPE == 12
+    const uint BU = 36u, QO = 4u;
+#else
+    const uint BU = 44u, QO = 12u;
+#endif
+    uint nb = pc.cols / 256u;
+    uint b = kb >> 3, j = kb & 7u;
+    uint base = (r * nb + b) * BU;
+    uint qw = base + QO + (j >> 1) * 8u + h * 4u;
+    uint shift = (j & 1u) * 4u;
+    q = (uvec4(w[qw], w[qw + 1u], w[qw + 2u], w[qw + 3u]) >> shift) & 0x0F0F0F0Fu;
+#if TYPE == 13
+    uint hw = base + 4u + h * 4u;
+    q |= ((uvec4(w[hw], w[hw + 1u], w[hw + 2u], w[hw + 3u]) >> j) & 0x01010101u) << 4;
+#endif
+    if (h == 0u) {
+        vec2 dm = unpackHalf2x16(w[base]);
+        uint sc, mn;
+        if (j < 4u) {
+            sc = byte_at(base + 1u, j) & 63u;
+            mn = byte_at(base + 1u, j + 4u) & 63u;
+        } else {
+            uint a = byte_at(base + 1u, j + 4u);
+            sc = (a & 0xFu) | ((byte_at(base + 1u, j - 4u) >> 6) << 4);
+            mn = (a >> 4) | ((byte_at(base + 1u, j) >> 6) << 4);
+        }
+        float d = dm.x * float(sc);
+        Wd[lr] = vec2(d, d);
+        Wm[lr] = dm.y * float(mn);
+    }
+#elif TYPE == 14
+    uint nb = pc.cols / 256u;
+    uint b = kb >> 3, g = (kb & 7u) * 2u + h;
+    uint base = (r * nb + b) * 53u;
+    uint n = g >> 3, kk = (g & 7u) >> 1;
+    uint qlw = base + (n * 64u + (kk & 1u) * 32u + h * 16u) / 4u;
+    uint qhw = base + (128u + n * 32u + h * 16u) / 4u;
+    uint ls = (kk >= 2u) ? 4u : 0u, hs = 2u * kk;
+    uvec4 ql = (uvec4(w[qlw], w[qlw + 1u], w[qlw + 2u], w[qlw + 3u]) >> ls) & 0x0F0F0F0Fu;
+    uvec4 qh = (uvec4(w[qhw], w[qhw + 1u], w[qhw + 2u], w[qhw + 3u]) >> hs) & 0x03030303u;
+    uvec4 u = ql | (qh << 4);
+    q = uvec4(sub_bytes(u.x, 0x20202020u), sub_bytes(u.y, 0x20202020u), sub_bytes(u.z, 0x20202020u), sub_bytes(u.w, 0x20202020u));
+    float d = unpackHalf2x16(w[base + 52u]).x * float(int(byte_at(base, 192u + g) << 24) >> 24);
+    Wd[lr][h] = d;
+#elif TYPE == 8
+    uint nb = pc.cols / 32u;
+    uint base = (r * nb + kb) * 9u;
+    uint qw = base + 1u + h * 4u;
+    q = uvec4(w[qw], w[qw + 1u], w[qw + 2u], w[qw + 3u]);
+    if (h == 0u) { float d = unpackHalf2x16(w[base]).x; Wd[lr] = vec2(d, d); }
+#elif TYPE == 2
+    uint nb = pc.cols / 32u;
+    uint base = (r * nb + kb) * 5u;
+    uvec4 u = (uvec4(w[base + 1u], w[base + 2u], w[base + 3u], w[base + 4u]) >> (h * 4u)) & 0x0F0F0F0Fu;
+    q = uvec4(sub_bytes(u.x, 0x08080808u), sub_bytes(u.y, 0x08080808u), sub_bytes(u.z, 0x08080808u), sub_bytes(u.w, 0x08080808u));
+    if (h == 0u) { float d = unpackHalf2x16(w[base]).x; Wd[lr] = vec2(d, d); }
+#endif
+    return q;
+}
+
+int dot16(uvec4 a, uvec4 b, int acc) {
+    acc += dotPacked4x8EXT(int(a.x), int(b.x));
+    acc += dotPacked4x8EXT(int(a.y), int(b.y));
+    acc += dotPacked4x8EXT(int(a.z), int(b.z));
+    acc += dotPacked4x8EXT(int(a.w), int(b.w));
+    return acc;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row0 = gl_WorkGroupID.x * BM;
+    uint tok0 = gl_WorkGroupID.y * BN;
+    uint tx = tid & 15u, ty = tid >> 4;
+    float acc[8][8];   // [token j][row i]
+    [[unroll]] for (uint j = 0u; j < 8u; j++) [[unroll]] for (uint i = 0u; i < 8u; i++) acc[j][i] = 0.0;
+
+    uint lr = tid >> 1, h = tid & 1u;
+    uint wr = min(row0 + lr, pc.rows - 1u);
+    uint xt = tok0 + lr;
+    uint nkb = pc.cols / 32u;
+    uint xb = (pc.tok_base + min(xt, pc.n_tok - 1u)) * nkb;
+
+    for (uint kb = 0u; kb < nkb; kb++) {
+        Wq[h][lr] = load_w(wr, kb, h, lr);
+        uvec4 xv = xq[(xb + kb) * 2u + h];
+        vec2 xs = xd[xb + kb];
+        if (xt >= pc.n_tok) { xv = uvec4(0u); xs = vec2(0.0); }
+        Xq[h][lr] = xv;
+        if (h == 0u) Xs[lr] = xs;
+        barrier();
+
+        uvec4 a0[8], a1[8];
+        [[unroll]] for (uint i = 0u; i < 8u; i++) { a0[i] = Wq[0][tx + 16u * i]; a1[i] = Wq[1][tx + 16u * i]; }
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            uvec4 b0 = Xq[0][ty + 16u * j], b1 = Xq[1][ty + 16u * j];
+            float dx = Xs[ty + 16u * j].x;
+            [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                vec2 s = Wd[tx + 16u * i];
+#ifdef SPLIT
+                float v = float(dot16(a0[i], b0, 0)) * s.x + float(dot16(a1[i], b1, 0)) * s.y;
+                acc[j][i] = fma(v, dx, acc[j][i]);
+#else
+                acc[j][i] = fma(float(dot16(a1[i], b1, dot16(a0[i], b0, 0))) * s.x, dx, acc[j][i]);
+#endif
+            }
+        }
+#ifdef HAS_MIN
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            float sx = Xs[ty + 16u * j].y;
+            [[unroll]] for (uint i = 0u; i < 8u; i++) acc[j][i] = fma(-Wm[tx + 16u * i], sx, acc[j][i]);
+        }
+#endif
+        barrier();
+    }
+
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        uint t = tok0 + ty + 16u * j;
+        if (t >= pc.n_tok) continue;
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            uint r = row0 + tx + 16u * i;
+            if (r >= pc.rows) continue;
+            uint o = pc.y_off + t * pc.ld + r;
+            if (pc.accumulate != 0u) y[o] += acc[j][i];
+            else y[o] = acc[j][i];
+        }
+    }
+}
