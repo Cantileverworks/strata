@@ -32,6 +32,7 @@ strata chat qwen2.5-coder:7b --session work      # resumable conversation
 strata bench qwen2.5-coder:7b                     # prompt and generation speed
 strata info qwen2.5-coder:7b --ctx 32768          # what it is, how it would load here
 strata list                                       # Ollama's models and your sessions
+strata serve                                      # HTTP API, see below
 strata sessions rm work
 ```
 
@@ -51,6 +52,79 @@ Common options:
 | `-v` | speed and memory after each answer |
 
 In `chat`, use `/stats` for context and memory per tier, `/history`, `/reset`, `/system TEXT`, `"""` to start and end multi-line input, and `/bye`.
+
+## Using it from other languages: the HTTP API
+
+`strata serve` runs an HTTP server on `127.0.0.1:11435` that speaks both Ollama's API and OpenAI's. Code, libraries and apps written for either one can use Strata by changing the address. Since the API is plain HTTP and JSON, any language works: Python, JavaScript, C#, Go, Rust, curl, and so on.
+
+```
+strata serve                       # loads a model on the first request that names one
+strata serve qwen2.5-coder:7b      # loads it now
+strata serve -p 8080 -c 8192       # another port, a longer context
+```
+
+| endpoint | protocol |
+|---|---|
+| `POST /api/generate`, `POST /api/chat` | Ollama; streamed as NDJSON by default, `"stream": false` for one reply |
+| `GET /api/tags`, `POST /api/show`, `GET /api/ps`, `GET /api/version` | Ollama |
+| `POST /v1/chat/completions`, `POST /v1/completions` | OpenAI; `"stream": true` streams server-sent events |
+| `GET /v1/models` | OpenAI |
+
+curl:
+
+```
+curl http://127.0.0.1:11435/api/chat -d '{"model":"qwen2.5-coder:7b","messages":[{"role":"user","content":"Hello"}],"stream":false}'
+```
+
+Python, with the `openai` package (the API key is required by the package but ignored by Strata):
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://127.0.0.1:11435/v1", api_key="strata")
+r = client.chat.completions.create(model="qwen2.5-coder:7b",
+                                   messages=[{"role": "user", "content": "Hello"}])
+print(r.choices[0].message.content)
+```
+
+Python, with no packages:
+
+```python
+import json, urllib.request
+req = urllib.request.Request("http://127.0.0.1:11435/api/chat", data=json.dumps({
+    "model": "qwen2.5-coder:7b", "stream": False,
+    "messages": [{"role": "user", "content": "Hello"}]}).encode())
+print(json.load(urllib.request.urlopen(req))["message"]["content"])
+```
+
+JavaScript (Node 18+ or a browser), streaming:
+
+```js
+const res = await fetch("http://127.0.0.1:11435/api/chat", {
+  method: "POST",
+  body: JSON.stringify({ model: "qwen2.5-coder:7b", messages: [{ role: "user", content: "Hello" }] }),
+});
+const reader = res.body.getReader(), dec = new TextDecoder();
+let buf = "";
+for (;;) {
+  const { done, value } = await reader.read();
+  if (done) break;
+  buf += dec.decode(value, { stream: true });
+  let i;
+  while ((i = buf.indexOf("\n")) >= 0) {
+    const line = buf.slice(0, i); buf = buf.slice(i + 1);
+    if (line) process.stdout.write(JSON.parse(line).message?.content ?? "");
+  }
+}
+```
+
+Requests accept the usual options: `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty`, `seed`, `num_predict` / `max_tokens`, `stop`, and `system`. Between requests, the server keeps the conversation's KV cache. When the next request starts with the same tokens, as a chat's next turn does, only the new part is computed. Asking for another model unloads the current one first.
+
+Notes:
+
+- The server listens on 127.0.0.1 only, so other machines can't reach it.
+- Browser pages from other sites are refused unless allowed with `--origins https://example.com,...`. Local pages and non-browser clients are always allowed.
+- It runs one model and one request at a time; other requests wait their turn.
+- Not supported yet: embeddings, images, `format` (JSON mode), and tools. Pulling and deleting models stays with Ollama. The context length comes from `-c`, not from a request's `num_ctx`.
 
 ## Performance
 
@@ -97,7 +171,8 @@ gen_test <model.gguf> <prompt|@file> <n> [batch] [top]           # STRATA_NGL, S
 
 | file | contents |
 |---|---|
-| `src/strata.nxa` | the CLI: run, chat and sessions, bench, info, list |
+| `src/strata.nxa` | the CLI: run, chat and sessions, bench, info, list, serve |
+| `src/api.nxa` | HTTP helpers for `serve`: replies, chunked streaming, origin checks |
 | `src/model.nxa` | the transformer forward pass, CPU and GPU, GPU planning and offload |
 | `src/kvcache.nxa` | the tiered, paged KV cache: compaction, context shift, session save/load |
 | `src/tokenizer.nxa` | byte-level BPE (GPT-2, Llama 3 and Qwen 2 pre-tokenizers), streaming detokenizer |
@@ -123,7 +198,7 @@ gen_test <model.gguf> <prompt|@file> <n> [batch] [top]           # STRATA_NGL, S
 
 - Linux and macOS have code paths, but only Windows has been tested.
 - There is no CUDA or Metal backend; Vulkan covers NVIDIA and AMD.
-- There is no HTTP server yet, and no multimodal models.
+- There are no multimodal models yet.
 - With partial offload the output head stays on the CPU. On cards where it doesn't fit, that costs about 20 ms per token.
 - Only Q4_K is repacked for the CPU. Q6_K and the other types use the original layout.
 - Environment switches for comparison and debugging: `STRATA_INT8=0` (float prompt matmuls), `STRATA_ATTN_PF=0` (the old attention kernel for prompts), `STRATA_NO_REPACK=1` (no CPU repacking), and `STRATA_VK_DEBUG=2` (GPU time per kernel).

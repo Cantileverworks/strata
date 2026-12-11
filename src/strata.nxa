@@ -6,6 +6,7 @@
 //   strata bench <model>               prompt and generation speed
 //   strata info <model>                what a model is and how it would load
 //   strata list                        models (Ollama's) and saved sessions
+//   strata serve [model]               an HTTP API, compatible with Ollama's and OpenAI's
 //
 // <model> is a .gguf path or an Ollama model name (qwen2.5-coder:7b).
 
@@ -15,6 +16,7 @@
 #include <std/json>
 #include <std/term>
 #include <std/time>
+#include <std/network>
 #include "native/strata_native.h"
 #include "native/strata_vk.h"
 #include "gguf.nxa"
@@ -24,6 +26,7 @@
 #include "sampler.nxa"
 #include "chat.nxa"
 #include "registry.nxa"
+#include "api.nxa"
 
 let const VERSION: string = "0.1.0";
 
@@ -54,6 +57,8 @@ struct Opts {
     session: string;
     verbose: bool;
     prompt_tokens: int = 512;  // bench
+    port: int = 11435;         // serve
+    origins: string;           // serve: browser origins allowed besides local pages
     rest: []string;
 }
 
@@ -90,6 +95,8 @@ fn usage() {
     io.println("  strata info <model>               model details and how it would load here");
     io.println("  strata list                       models Ollama has, and saved sessions");
     io.println("  strata sessions [rm <name>]       saved sessions");
+    io.println("  strata serve [model]              HTTP API on 127.0.0.1, compatible with Ollama's and");
+    io.println("                                    OpenAI's (/api/chat, /v1/chat/completions, ...)");
     io.println("");
     io.println("<model> is a .gguf file or an Ollama model name, e.g. qwen2.5-coder:7b");
     io.println("");
@@ -110,6 +117,8 @@ fn usage() {
     io.println("  --gpu-kv T            context copy in VRAM: auto (f16 if the model fits, else q8_0), f16, q8_0");
     io.println("  --batch N             prompt tokens per batch (256)");
     io.println("  --prompt-tokens N     bench prompt length (512)");
+    io.println("  -p, --port N          serve: port (11435; Ollama itself uses 11434)");
+    io.println("  --origins LIST        serve: browser origins allowed besides local pages, comma-separated (* = any)");
     io.println("  -v, --verbose         timings and memory after each answer");
 }
 
@@ -143,6 +152,8 @@ fn parse_args(args: []string): Result[Opts] {
         else if (a == "--template") { o.template = v; }
         else if (a == "-s" || a == "--session") { o.session = v; }
         else if (a == "--prompt-tokens") { o.prompt_tokens = io.to_int(v); }
+        else if (a == "-p" || a == "--port") { o.port = io.to_int(v); }
+        else if (a == "--origins") { o.origins = v; }
         else { took = false; }
         if (took) {
             if (!has_val) { return err("option " + a + " needs a value"); }
@@ -625,6 +636,673 @@ fn cmd_sessions(o: *Opts): Result[void] {
     return ok();
 }
 
+// ---- serve: an HTTP API (Ollama's and OpenAI's) ----
+//
+// One model is loaded at a time; a request naming another one switches to it.
+// Requests are answered one after another. Between requests the KV cache stays:
+// a prompt that starts like the last conversation (the usual case for chat) only
+// computes its new tokens.
+
+let const K_GENERATE: int = 0;   // Ollama /api/generate
+let const K_CHAT: int = 1;       // Ollama /api/chat
+let const K_OAI_CHAT: int = 2;   // OpenAI /v1/chat/completions
+let const K_OAI_TEXT: int = 3;   // OpenAI /v1/completions
+
+struct Server {
+    o: *Opts;
+    loaded: bool;
+    e: Engine;
+    origins: []string;
+    requests: int;
+}
+
+// Sampling and stopping for one request.
+struct Gen {
+    temp: float;
+    top_k: int;
+    top_p: float;
+    min_p: float;
+    repeat_penalty: float;
+    repeat_last_n: int;
+    seed: long;
+    n_predict: int;
+    stops: []string;
+}
+
+struct Outcome {
+    text: string;
+    reason: string;     // stop, length, disconnected
+    prompt_n: int;      // prompt tokens computed for this request
+    prompt_total: int;  // prompt tokens in all (cached ones included)
+    prompt_ms: float;
+    gen_n: int;
+    gen_ms: float;
+    error: string;
+}
+
+fn gen_defaults(o: *Opts): Gen {
+    let g = Gen { temp: o.temp, top_k: o.top_k, top_p: o.top_p, min_p: o.min_p };
+    g.repeat_penalty = o.repeat_penalty;
+    g.repeat_last_n = o.repeat_last_n;
+    g.seed = o.seed;
+    g.n_predict = o.n_predict;
+    return g;
+}
+
+fn jnum(j: Json, key: string): bool { return j.has(key) && j.get(key).is_number(); }
+
+// A stop field: one string or an array of them.
+fn add_stops(g: *Gen, v: Json) {
+    if (v.is_string()) { g.stops.push(v.as_string()); }
+    if (v.is_array()) {
+        for (i, v.len()) {
+            if (v.get(i).is_string()) { g.stops.push(v.get(i).as_string()); }
+        }
+    }
+}
+
+// Ollama's "options" object.
+fn gen_ollama(g: *Gen, opt: Json) {
+    if (!opt.is_object()) { return; }
+    if (jnum(opt, "temperature")) { g.temp = opt.get("temperature").as_float(); }
+    if (jnum(opt, "top_k")) { g.top_k = opt.get("top_k").as_int(); }
+    if (jnum(opt, "top_p")) { g.top_p = opt.get("top_p").as_float(); }
+    if (jnum(opt, "min_p")) { g.min_p = opt.get("min_p").as_float(); }
+    if (jnum(opt, "repeat_penalty")) { g.repeat_penalty = opt.get("repeat_penalty").as_float(); }
+    if (jnum(opt, "repeat_last_n")) { g.repeat_last_n = opt.get("repeat_last_n").as_int(); }
+    if (jnum(opt, "seed")) { g.seed = (long)opt.get("seed").as_float(); }
+    if (jnum(opt, "num_predict")) { g.n_predict = opt.get("num_predict").as_int(); }
+    if (opt.has("stop")) { add_stops(g, opt.get("stop")); }
+}
+
+// OpenAI's fields, at the top level of the request.
+fn gen_openai(g: *Gen, j: Json) {
+    if (jnum(j, "temperature")) { g.temp = j.get("temperature").as_float(); }
+    if (jnum(j, "top_p")) { g.top_p = j.get("top_p").as_float(); }
+    if (jnum(j, "seed")) { g.seed = (long)j.get("seed").as_float(); }
+    if (jnum(j, "max_tokens")) { g.n_predict = j.get("max_tokens").as_int(); }
+    if (jnum(j, "max_completion_tokens")) { g.n_predict = j.get("max_completion_tokens").as_int(); }
+    if (j.has("stop")) { add_stops(g, j.get("stop")); }
+}
+
+// Message content: a string, or OpenAI's list of parts (the text parts joined).
+fn content_text(c: Json): string {
+    if (c.is_string()) { return c.as_string(); }
+    let s = "";
+    if (c.is_array()) {
+        for (i, c.len()) {
+            let p = c.get(i);
+            if (p.is_object() && p.get("type").as_string() == "text") { s += p.get("text").as_string(); }
+        }
+    }
+    return s;
+}
+
+// A chat (messages with roles) in the model's format, ending where the assistant
+// speaks next. Consecutive user messages are joined; a final assistant message is
+// continued rather than closed.
+fn render_chat(tp: *Template, msgs: Json): Result[string] {
+    if (!msgs.is_array() || msgs.len() == 0) { return err("messages must be a non-empty array"); }
+    let system = "";
+    let text = "";
+    let first = true;
+    let user = "";
+    let pending_end = false;
+    for (i, msgs.len()) {
+        let m = msgs.get(i);
+        let role = m.get("role").as_string();
+        let c = content_text(m.get("content"));
+        if (m.has("images") && m.get("images").is_array() && m.get("images").len() > 0) {
+            return err("this model takes text only (images are not supported)");
+        }
+        if (role == "system" || role == "developer") {
+            if (system != "") { system += "\n\n"; }
+            system += c;
+        } else if (role == "user" || role == "tool") {
+            if (user != "") { user += "\n\n"; }
+            user += c;
+        } else if (role == "assistant") {
+            if (user != "") {
+                if (pending_end) { text += chat.end_turn(tp); }
+                text += chat.user_turn(tp, system, user, first);
+                first = false;
+                user = "";
+            }
+            text += c;
+            pending_end = true;
+        } else {
+            return err("unknown message role '" + role + "'");
+        }
+    }
+    if (user != "") {
+        if (pending_end) { text += chat.end_turn(tp); }
+        text += chat.user_turn(tp, system, user, first);
+    } else if (first) {
+        return err("there is no user message");
+    }
+    return ok(text);
+}
+
+fn unload(srv: *Server) {
+    if (!srv.loaded) { return; }
+    model.release(&srv.e.m);
+    kvcache.clear(&srv.e.kv);
+    gguf.close(&srv.e.g);
+    srv.loaded = false;
+}
+
+// Makes the named model the loaded one ("" keeps the current one).
+fn ensure_model(srv: *Server, name: string): Result[void] {
+    if (name == "") {
+        if (srv.loaded) { return ok(); }
+        return err("no model given");
+    }
+    let ref = registry.resolve(name)?;
+    if (srv.loaded && srv.e.ref.path == ref.path) { return ok(); }
+    unload(srv);
+    io.eprintln(term.dim("loading " + name + " ..."));
+    srv.o.model = name;
+    let r = load_engine(srv.o);
+    if (!r.ok()) { return err(r.error()); }
+    srv.e = r.value();
+    srv.loaded = true;
+    io.eprintln(term.dim(f"{srv.e.m.name} on {device_line(&srv.e)}, loaded in {srv.e.load_ms:.0} ms"));
+    return ok();
+}
+
+fn gen_sampler(g: *Gen): Sampler {
+    let c = sampler.Config {};
+    c.temperature = g.temp;
+    c.top_k = g.top_k;
+    c.top_p = g.top_p;
+    c.min_p = g.min_p;
+    c.repeat_penalty = g.repeat_penalty;
+    c.repeat_last_n = g.repeat_last_n;
+    c.seed = g.seed;
+    return sampler.create(c);
+}
+
+// One streamed chunk of text, in the endpoint's format.
+fn chunk_for(kind: int, name: string, id: string, piece: string, first: bool): string {
+    if (kind == K_GENERATE || kind == K_CHAT) {
+        let j = json.object();
+        j.set("model", json.string(name));
+        j.set("created_at", json.string(api.now_iso()));
+        if (kind == K_GENERATE) {
+            j.set("response", json.string(piece));
+        } else {
+            let msg = json.object();
+            msg.set("role", json.string("assistant"));
+            msg.set("content", json.string(piece));
+            j.set("message", msg);
+        }
+        j.set("done", json.bool(false));
+        return json.stringify(j) + "\n";
+    }
+    let c = json.object();
+    c.set("index", json.int(0));
+    if (kind == K_OAI_CHAT) {
+        let d = json.object();
+        if (first) { d.set("role", json.string("assistant")); }
+        d.set("content", json.string(piece));
+        c.set("delta", d);
+    } else {
+        c.set("text", json.string(piece));
+    }
+    c.set("finish_reason", json.null());
+    let j = json.object();
+    j.set("id", json.string(id));
+    if (kind == K_OAI_CHAT) { j.set("object", json.string("chat.completion.chunk")); }
+    else { j.set("object", json.string("text_completion")); }
+    j.set("created", json.of(time.unix()));
+    j.set("model", json.string(name));
+    let arr = json.array();
+    arr.push(c);
+    j.set("choices", arr);
+    return "data: " + json.stringify(j) + "\n\n";
+}
+
+// Runs the prompt text and samples a reply. With a stream, pieces go out as they
+// are made (held back only while they could be the start of a stop string).
+fn complete(srv: *Server, text: string, g: *Gen, kind: int, name: string, id: string, st: *Stream, streaming: bool): Outcome {
+    let e = &srv.e;
+    let out = Outcome { reason: "stop" };
+    let toks: []int;
+    if (e.tk.add_bos && e.tk.bos >= 0) { toks.push(e.tk.bos); }
+    for (t in tokenizer.encode(&e.tk, text, true)) { toks.push(t); }
+    let max_ctx = e.kv.cfg.max_ctx;
+    // a prompt too long for the context keeps its start and its end
+    let limit = max_ctx - 256;
+    if (limit < max_ctx / 2) { limit = max_ctx / 2; }
+    if (len(toks) > limit) {
+        let head = limit / 4;
+        let cut: []int;
+        for (i, head) { cut.push(toks[i]); }
+        let from = len(toks) - (limit - head);
+        for (i, limit - head) { cut.push(toks[from + i]); }
+        toks = cut;
+    }
+    out.prompt_total = len(toks);
+    // reuse what the cache already holds; at least one token is computed, for its logits
+    let common = kvcache.common_prefix(&e.kv, toks);
+    if (common >= len(toks)) { common = len(toks) - 1; }
+    if (common == 0) { kvcache.clear(&e.kv); } else { kvcache.truncate(&e.kv, common); }
+    let keep = max_ctx / 8;
+    if (keep > len(toks)) { keep = len(toks); }
+    e.kv.cfg.keep = keep;
+    let rest: []int;
+    for (i, len(toks) - common) { rest.push(toks[common + i]); }
+    let t0: float = st_now_ms();
+    if (!model.eval(&e.m, &e.kv, rest, false)) {
+        out.error = "the prompt could not be processed (context full?)";
+        return out;
+    }
+    out.prompt_ms = st_now_ms() - t0;
+    out.prompt_n = len(rest);
+
+    let s = gen_sampler(g);
+    let n_max = g.n_predict;
+    if (n_max < 0 || n_max > max_ctx) { n_max = max_ctx; }
+    let hold = 0;
+    for (sp in g.stops) { if (len(sp) - 1 > hold) { hold = len(sp) - 1; } }
+    let d = tokenizer.Detok {};
+    let all = "";
+    let emitted = 0;
+    let first = true;
+    let t1: float = st_now_ms();
+    let n = 0;
+    out.reason = "length";
+    while (n < n_max) {
+        let id2 = sampler.sample(&s, e.m.logits, e.m.vocab, &e.kv.tokens);
+        if (tokenizer.is_stop(&e.tk, id2)) { out.reason = "stop"; break; }
+        all += tokenizer.detok_push(&e.tk, &d, id2);
+        n++;
+        // a stop string ends the reply where it begins
+        let cut = -1;
+        for (sp in g.stops) {
+            if (sp == "") { continue; }
+            let from = emitted - len(sp);
+            if (from < 0) { from = 0; }
+            let at = all.index_of(sp, from);
+            if (at >= 0 && (cut < 0 || at < cut)) { cut = at; }
+        }
+        if (cut >= 0) {
+            all = all.substring(0, cut);
+            out.reason = "stop";
+            break;
+        }
+        let safe = len(all) - hold;
+        if (streaming && safe > emitted) {
+            if (!api.send(st, chunk_for(kind, name, id, all.substring(emitted, safe - emitted), first))) {
+                out.reason = "disconnected";
+                break;
+            }
+            first = false;
+            emitted = safe;
+        }
+        let one = [id2];
+        if (!model.eval(&e.m, &e.kv, one, false)) { out.reason = "length"; break; }
+    }
+    if (streaming && out.reason != "disconnected" && len(all) > emitted) {
+        api.send(st, chunk_for(kind, name, id, all.substring(emitted, -1), first));
+    }
+    out.gen_ms = st_now_ms() - t1;
+    out.gen_n = n;
+    out.text = all;
+    return out;
+}
+
+fn ns(ms: float): Json { return json.of((long)(ms * 1000000.0)); }
+
+// The closing object of an Ollama reply (with the whole text when not streamed).
+fn ollama_final(kind: int, name: string, oc: *Outcome, text: string, total_ms: float, load_ms: float): Json {
+    let j = json.object();
+    j.set("model", json.string(name));
+    j.set("created_at", json.string(api.now_iso()));
+    if (kind == K_GENERATE) {
+        j.set("response", json.string(text));
+    } else {
+        let msg = json.object();
+        msg.set("role", json.string("assistant"));
+        msg.set("content", json.string(text));
+        j.set("message", msg);
+    }
+    j.set("done", json.bool(true));
+    j.set("done_reason", json.string(oc.reason));
+    j.set("total_duration", ns(total_ms));
+    j.set("load_duration", ns(load_ms));
+    j.set("prompt_eval_count", json.int(oc.prompt_n));   // computed now; cached tokens are not counted
+    j.set("prompt_eval_duration", ns(oc.prompt_ms));
+    j.set("eval_count", json.int(oc.gen_n));
+    j.set("eval_duration", ns(oc.gen_ms));
+    return j;
+}
+
+fn oai_usage(oc: *Outcome): Json {
+    let u = json.object();
+    u.set("prompt_tokens", json.int(oc.prompt_total));
+    u.set("completion_tokens", json.int(oc.gen_n));
+    u.set("total_tokens", json.int(oc.prompt_total + oc.gen_n));
+    return u;
+}
+
+// /api/generate, /api/chat, /v1/chat/completions, /v1/completions
+fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
+    let t0: float = st_now_ms();
+    let name = j.get("model").as_string();
+    let openai = kind == K_OAI_CHAT || kind == K_OAI_TEXT;
+    let streaming = !openai;
+    if (j.has("stream") && j.get("stream").is_bool()) { streaming = j.get("stream").as_bool(); }
+    if (j.has("images") && j.get("images").is_array() && j.get("images").len() > 0) {
+        return api.reply_error(req, 400, "this model takes text only (images are not supported)");
+    }
+    let tl: float = st_now_ms();
+    let lr = ensure_model(srv, name);
+    if (!lr.ok()) {
+        let status = 500;
+        if (lr.error().contains("not found") || lr.error().contains("no model")) { status = 404; }
+        return api.reply_error(req, status, lr.error());
+    }
+    let load_ms: float = st_now_ms() - tl;
+    if (name == "") { name = srv.e.ref.name; }
+    let e = &srv.e;
+
+    let g = gen_defaults(srv.o);
+    if (openai) { gen_openai(&g, j); } else { gen_ollama(&g, j.get("options")); }
+
+    // the prompt text
+    let text = "";
+    if (kind == K_GENERATE || kind == K_OAI_TEXT) {
+        let prompt = content_text(j.get("prompt"));
+        if (prompt == "" && kind == K_GENERATE) {
+            // an empty prompt only loads the model (Ollama clients use this to preload)
+            let lj = json.object();
+            lj.set("model", json.string(name));
+            lj.set("created_at", json.string(api.now_iso()));
+            lj.set("response", json.string(""));
+            lj.set("done", json.bool(true));
+            lj.set("done_reason", json.string("load"));
+            return api.reply_json(req, 200, lj);
+        }
+        let raw = j.has("raw") && j.get("raw").as_bool();
+        if (raw || kind == K_OAI_TEXT) { text = prompt; }
+        else { text = chat.user_turn(&e.tp, j.get("system").as_string(), prompt, true); }
+        if (j.has("suffix") && j.get("suffix").as_string() != "") {
+            return api.reply_error(req, 400, "suffix (fill-in-the-middle) is not supported");
+        }
+    } else {
+        let r = render_chat(&e.tp, j.get("messages"));
+        if (!r.ok()) { return api.reply_error(req, 400, r.error()); }
+        text = r.value();
+    }
+
+    let id = f"chatcmpl-{st_next_id()}";
+    if (kind == K_OAI_TEXT) { id = f"cmpl-{st_next_id()}"; }
+    let st = api.Stream {};
+    if (streaming) {
+        let ctype = "application/x-ndjson";
+        if (openai) { ctype = "text/event-stream"; }
+        st = api.begin_stream(req, ctype);
+    }
+    let oc = complete(srv, text, &g, kind, name, id, &st, streaming);
+    let total_ms: float = st_now_ms() - t0;
+    if (oc.error != "") {
+        if (!streaming) { return api.reply_error(req, 500, oc.error); }
+        let ej = json.object();
+        ej.set("error", json.string(oc.error));
+        if (openai) { api.send(&st, "data: " + json.stringify(ej) + "\n\n"); }
+        else { api.send(&st, json.stringify(ej) + "\n"); }
+        api.end_stream(&st);
+        return 500;
+    }
+    let finish = oc.reason;
+    if (finish == "disconnected") { finish = "stop"; }
+
+    if (!openai) {
+        if (streaming) {
+            api.send(&st, json.stringify(ollama_final(kind, name, &oc, "", total_ms, load_ms)) + "\n");
+            api.end_stream(&st);
+            return 200;
+        }
+        return api.reply_json(req, 200, ollama_final(kind, name, &oc, oc.text, total_ms, load_ms));
+    }
+
+    // OpenAI
+    if (streaming) {
+        let c = json.object();
+        c.set("index", json.int(0));
+        if (kind == K_OAI_CHAT) { c.set("delta", json.object()); } else { c.set("text", json.string("")); }
+        c.set("finish_reason", json.string(finish));
+        let fj = json.object();
+        fj.set("id", json.string(id));
+        if (kind == K_OAI_CHAT) { fj.set("object", json.string("chat.completion.chunk")); }
+        else { fj.set("object", json.string("text_completion")); }
+        fj.set("created", json.of(time.unix()));
+        fj.set("model", json.string(name));
+        let arr = json.array();
+        arr.push(c);
+        fj.set("choices", arr);
+        fj.set("usage", oai_usage(&oc));
+        api.send(&st, "data: " + json.stringify(fj) + "\n\n");
+        api.send(&st, "data: [DONE]\n\n");
+        api.end_stream(&st);
+        return 200;
+    }
+    let c = json.object();
+    c.set("index", json.int(0));
+    if (kind == K_OAI_CHAT) {
+        let msg = json.object();
+        msg.set("role", json.string("assistant"));
+        msg.set("content", json.string(oc.text));
+        c.set("message", msg);
+    } else {
+        c.set("text", json.string(oc.text));
+    }
+    c.set("finish_reason", json.string(finish));
+    let rj = json.object();
+    rj.set("id", json.string(id));
+    if (kind == K_OAI_CHAT) { rj.set("object", json.string("chat.completion")); }
+    else { rj.set("object", json.string("text_completion")); }
+    rj.set("created", json.of(time.unix()));
+    rj.set("model", json.string(name));
+    let arr = json.array();
+    arr.push(c);
+    rj.set("choices", arr);
+    rj.set("usage", oai_usage(&oc));
+    return api.reply_json(req, 200, rj);
+}
+
+// Model facts for /api/tags, /api/show and /api/ps.
+fn model_details(g: *Gguf): Json {
+    let d = json.object();
+    let arch = gguf.get_str(g, "general.architecture", "");
+    d.set("format", json.string("gguf"));
+    d.set("family", json.string(arch));
+    let fams = json.array();
+    fams.push(json.string(arch));
+    d.set("families", fams);
+    let total: long = 0;
+    let counts: map[string]long;
+    for (t in g.tensors) {
+        let tn: string = st_type_name(t.type);
+        counts[tn] = counts.get(tn).or(0) + t.n_elems;
+        total += t.n_elems;
+    }
+    let bil = (float)total / 1000000000.0;
+    d.set("parameter_size", json.string(f"{bil:.1}B"));
+    let top = "";
+    let best: long = 0;
+    for (k in counts.keys()) {
+        if (k != "F32" && counts[k] > best) { best = counts[k]; top = k; }
+    }
+    d.set("quantization_level", json.string(top));
+    return d;
+}
+
+fn handle_tags(req: HttpRequest): int {
+    let arr = json.array();
+    for (m in registry.list()) {
+        let j = json.object();
+        j.set("name", json.string(m.name));
+        j.set("model", json.string(m.name));
+        let mod: long = file.modified(m.path);
+        j.set("modified_at", json.string(api.iso_of(mod)));
+        j.set("size", json.of(m.size));
+        j.set("digest", json.string(""));
+        let gr = gguf.open(m.path);
+        if (gr.ok()) {
+            let g = gr.value();
+            j.set("details", model_details(&g));
+            gguf.close(&g);
+        }
+        arr.push(j);
+    }
+    let out = json.object();
+    out.set("models", arr);
+    return api.reply_json(req, 200, out);
+}
+
+fn handle_openai_models(req: HttpRequest): int {
+    let arr = json.array();
+    for (m in registry.list()) {
+        let j = json.object();
+        j.set("id", json.string(m.name));
+        j.set("object", json.string("model"));
+        let mod: long = file.modified(m.path);
+        j.set("created", json.of(mod));
+        j.set("owned_by", json.string("library"));
+        arr.push(j);
+    }
+    let out = json.object();
+    out.set("object", json.string("list"));
+    out.set("data", arr);
+    return api.reply_json(req, 200, out);
+}
+
+fn handle_show(req: HttpRequest, j: Json): int {
+    let name = j.get("model").as_string();
+    if (name == "") { name = j.get("name").as_string(); }
+    let rr = registry.resolve(name);
+    if (!rr.ok()) { return api.reply_error(req, 404, rr.error()); }
+    let ref = rr.value();
+    let gr = gguf.open(ref.path);
+    if (!gr.ok()) { return api.reply_error(req, 500, gr.error()); }
+    let g = gr.value();
+    let arch = gguf.get_str(&g, "general.architecture", "");
+    let out = json.object();
+    out.set("modelfile", json.string(""));
+    out.set("parameters", json.string(""));
+    out.set("template", json.string(gguf.get_str(&g, "tokenizer.chat_template", "")));
+    out.set("details", model_details(&g));
+    let info = json.object();
+    info.set("general.architecture", json.string(arch));
+    info.set("general.name", json.string(gguf.get_str(&g, "general.name", "")));
+    let keys = ["context_length", "embedding_length", "block_count", "feed_forward_length", "attention.head_count", "attention.head_count_kv"];
+    for (k in keys) {
+        let full = arch + "." + k;
+        if (gguf.has(&g, full)) { info.set(full, json.of(gguf.get_int(&g, full, 0))); }
+    }
+    out.set("model_info", info);
+    let caps = json.array();
+    caps.push(json.string("completion"));
+    out.set("capabilities", caps);
+    gguf.close(&g);
+    return api.reply_json(req, 200, out);
+}
+
+fn handle_ps(srv: *Server, req: HttpRequest): int {
+    let arr = json.array();
+    if (srv.loaded) {
+        let j = json.object();
+        j.set("name", json.string(srv.e.ref.name));
+        j.set("model", json.string(srv.e.ref.name));
+        j.set("size", json.of(srv.e.ref.size));
+        j.set("size_vram", json.of(srv.e.m.g_bytes));
+        j.set("digest", json.string(""));
+        j.set("details", model_details(&srv.e.g));
+        j.set("expires_at", json.string("2100-01-01T00:00:00Z"));
+        j.set("context_length", json.int(srv.e.kv.cfg.max_ctx));
+        arr.push(j);
+    }
+    let out = json.object();
+    out.set("models", arr);
+    return api.reply_json(req, 200, out);
+}
+
+fn handle(srv: *Server, req: HttpRequest): int {
+    let path = req.path;
+    let q = path.index_of("?");
+    if (q >= 0) { path = path.substring(0, q); }
+    if (len(path) > 1 && path.ends_with("/")) { path = path.substring(0, len(path) - 1); }
+    let m = req.method;
+    if (m == "OPTIONS") { return api.reply_preflight(req); }
+    if (!api.origin_ok(req, srv.origins)) {
+        return api.reply_error(req, 403, "origin not allowed (start the server with --origins to allow it)");
+    }
+    if ((m == "GET" || m == "HEAD") && path == "/") { return api.reply_text(req, 200, "Strata is running"); }
+    if (m == "GET" && path == "/api/version") {
+        let j = json.object();
+        j.set("version", json.string(VERSION));
+        return api.reply_json(req, 200, j);
+    }
+    if (m == "GET" && path == "/api/tags") { return handle_tags(req); }
+    if (m == "GET" && path == "/api/ps") { return handle_ps(srv, req); }
+    if (m == "GET" && path == "/v1/models") { return handle_openai_models(req); }
+    let gen_paths = ["/api/generate", "/api/chat", "/v1/chat/completions", "/v1/completions", "/api/show"];
+    if (gen_paths.contains(path)) {
+        if (m != "POST") { return api.reply_error(req, 405, "use POST"); }
+        let j: Json = json.parse(req.body);
+        if (!j.ok() || !j.is_object()) { return api.reply_error(req, 400, "the body must be a JSON object"); }
+        if (path == "/api/show") { return handle_show(req, j); }
+        let kind = K_GENERATE;
+        if (path == "/api/chat") { kind = K_CHAT; }
+        if (path == "/v1/chat/completions") { kind = K_OAI_CHAT; }
+        if (path == "/v1/completions") { kind = K_OAI_TEXT; }
+        return handle_generate(srv, req, j, kind);
+    }
+    let embeds = ["/api/embed", "/api/embeddings", "/v1/embeddings"];
+    if (embeds.contains(path)) { return api.reply_error(req, 501, "embeddings are not supported by Strata yet"); }
+    let manage = ["/api/pull", "/api/push", "/api/create", "/api/copy", "/api/delete", "/api/blobs"];
+    for (u in manage) {
+        if (path == u || path.starts_with(u + "/")) {
+            return api.reply_error(req, 501, path + " is not supported by Strata: use Ollama to pull and manage models, and Strata runs them");
+        }
+    }
+    return api.reply_error(req, 404, "no such endpoint: " + m + " " + path);
+}
+
+fn cmd_serve(o: *Opts): Result[void] {
+    let srv = Server { o: o };
+    if (o.origins != "") {
+        for (part in o.origins.split(",")) {
+            let p = part.trim();
+            if (p != "") { srv.origins.push(p); }
+        }
+    }
+    if (o.model != "") { ensure_model(&srv, o.model)?; }
+    let lr = http.localhost(o.port);
+    if (!lr.ok()) {
+        return err(f"cannot listen on 127.0.0.1:{o.port}: {lr.error()} (is another server using it? pick one with --port)");
+    }
+    let hs = lr.value();
+    io.eprintln(term.bold(f"Strata API on http://127.0.0.1:{hs.port}"));
+    io.eprintln(term.dim("  Ollama: /api/generate /api/chat /api/tags /api/show /api/ps /api/version"));
+    io.eprintln(term.dim("  OpenAI: /v1/chat/completions /v1/completions /v1/models"));
+    if (!srv.loaded) { io.eprintln(term.dim("  no model loaded yet; the first request loads the one it names")); }
+    while (true) {
+        let r = http.accept(hs);
+        if (!r.ok()) { continue; }
+        let req = r.value();
+        let t0: float = st_now_ms();
+        let status = handle(&srv, req);
+        let ms: float = st_now_ms() - t0;
+        srv.requests++;
+        let p = req.path;
+        if (o.verbose || p != "/") { io.eprintln(term.dim(f"{req.method} {p} -> {status} ({ms:.0} ms)")); }
+    }
+    return ok();
+}
+
 fn main(args: []string): int {
     let r = parse_args(args);
     if (!r.ok()) { io.eprintln("strata: " + r.error()); return 2; }
@@ -637,6 +1315,7 @@ fn main(args: []string): int {
     else if (o.cmd == "info") { res = cmd_info(&o); }
     else if (o.cmd == "list" || o.cmd == "ls") { res = cmd_list(&o); }
     else if (o.cmd == "sessions") { res = cmd_sessions(&o); }
+    else if (o.cmd == "serve") { res = cmd_serve(&o); }
     else if (o.cmd == "version" || o.cmd == "--version") { io.println("strata " + VERSION); return 0; }
     else { io.eprintln("strata: unknown command '" + o.cmd + "'"); usage(); return 2; }
     if (!res.ok()) { io.eprintln("strata: " + res.error()); return 1; }

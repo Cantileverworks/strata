@@ -1,0 +1,139 @@
+// HTTP plumbing for `strata serve`: JSON replies, streamed (chunked) replies, and
+// the origin check that keeps web pages in a browser from driving the API.
+//
+// The server listens on 127.0.0.1 only (http.localhost). A request from a browser
+// carries an Origin header; only local pages (localhost, 127.0.0.1) and origins
+// given with --origins are answered. Programs (curl, Python, Node...) send no
+// Origin and are always answered.
+
+#include <std/network>
+#include <std/json>
+#include <std/time>
+
+// A streamed reply: chunked transfer encoding over the request's socket.
+struct Stream {
+    socket: int;
+    open: bool;     // false once a write failed (the client went away)
+}
+
+fn hex(n: int): string {
+    let digits = "0123456789abcdef";
+    if (n <= 0) { return "0"; }
+    let s = "";
+    let v = n;
+    while (v > 0) {
+        s = digits.substring(v % 16, 1) + s;
+        v = v / 16;
+    }
+    return s;
+}
+
+// The value of a request header (name matched without regard to case), or "".
+fn header(req: HttpRequest, name: string): string {
+    let want = name.lower() + ":";
+    for (h in req.headers) {
+        if (h.lower().starts_with(want)) { return h.substring(len(want), -1).trim(); }
+    }
+    return "";
+}
+
+priv fn local_origin(o: string): bool {
+    let hosts = ["http://localhost", "https://localhost", "http://127.0.0.1", "https://127.0.0.1", "http://[::1]", "https://[::1]"];
+    for (h in hosts) {
+        if (o == h || o.starts_with(h + ":")) { return true; }
+    }
+    return false;
+}
+
+// Whether a request may be answered: no Origin (not a browser), a local page, or
+// an origin in `allowed` ("*" allows every origin).
+fn origin_ok(req: HttpRequest, allowed: []string): bool {
+    let o = header(req, "Origin");
+    if (o == "") { return true; }
+    if (local_origin(o)) { return true; }
+    for (a in allowed) {
+        if (a == "*" || a == o) { return true; }
+    }
+    return false;
+}
+
+// Header lines that let the requesting page read the reply (CORS).
+fn cors(req: HttpRequest): []string {
+    let out: []string;
+    let o = header(req, "Origin");
+    if (o != "") {
+        out.push("Access-Control-Allow-Origin: " + o);
+        out.push("Vary: Origin");
+    }
+    return out;
+}
+
+// The reply functions answer, close the connection, and return the status.
+fn reply_json(req: HttpRequest, status: int, body: Json): int {
+    let hs = cors(req);
+    hs.push("Content-Type: application/json; charset=utf-8");
+    http.reply(req, status, json.stringify(body), hs);
+    return status;
+}
+
+fn reply_error(req: HttpRequest, status: int, msg: string): int {
+    let j = json.object();
+    j.set("error", json.string(msg));
+    return reply_json(req, status, j);
+}
+
+fn reply_text(req: HttpRequest, status: int, text: string): int {
+    let hs = cors(req);
+    hs.push("Content-Type: text/plain; charset=utf-8");
+    http.reply(req, status, text, hs);
+    return status;
+}
+
+// The answer to a CORS preflight (OPTIONS).
+fn reply_preflight(req: HttpRequest): int {
+    let hs = cors(req);
+    hs.push("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS");
+    hs.push("Access-Control-Allow-Headers: Authorization, Content-Type, User-Agent, Accept, X-Requested-With");
+    hs.push("Access-Control-Max-Age: 600");
+    http.reply(req, 204, "", hs);
+    return 204;
+}
+
+// Starts a streamed 200 reply of the given content type.
+fn begin_stream(req: HttpRequest, content_type: string): Stream {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: " + content_type + "\r\nTransfer-Encoding: chunked\r\nCache-Control: no-cache\r\nConnection: close\r\n";
+    for (h in cors(req)) { head += h + "\r\n"; }
+    head += "\r\n";
+    let st = Stream { socket: req.socket, open: true };
+    let n: int = tcp.send(req.socket, head);
+    if (n < len(head)) { st.open = false; }
+    return st;
+}
+
+// Sends one piece of a streamed reply. False when the client is gone.
+fn send(st: *Stream, data: string): bool {
+    if (!st.open) { return false; }
+    if (len(data) == 0) { return true; }
+    let frame = hex(len(data)) + "\r\n" + data + "\r\n";
+    let n: int = tcp.send(st.socket, frame);
+    if (n < len(frame)) { st.open = false; }
+    return st.open;
+}
+
+fn end_stream(st: *Stream) {
+    if (st.open) { tcp.send(st.socket, "0\r\n\r\n"); }
+    tcp.close(st.socket);
+    st.open = false;
+}
+
+// Now as RFC 3339 in UTC, the way Ollama writes created_at.
+fn now_iso(): string {
+    let t: long = time.unix();
+    let s: string = time.format_utc("%Y-%m-%dT%H:%M:%SZ", t);
+    return s;
+}
+
+fn iso_of(t: long): string {
+    let s: string = time.format_utc("%Y-%m-%dT%H:%M:%SZ", t);
+    return s;
+}

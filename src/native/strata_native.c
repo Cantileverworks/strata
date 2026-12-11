@@ -1506,6 +1506,7 @@ static void rp_task(void* c_, int64_t g0, int64_t g1, int tid) {
 }
 
 int st_repack_type(int type) { return type == ST_Q4_K ? ST_Q4_K_X8 : type; }
+int st_is_repacked(int type) { return type == ST_Q4_K_X8; }
 
 uint8_t* st_repack(const uint8_t* w, int type, int64_t rows, int64_t cols) {
 #if ST_X86

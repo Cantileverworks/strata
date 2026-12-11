@@ -92,6 +92,7 @@ int       st_type_ok(int type);                       /* supported weight type? 
  * NULL when the type or shape has none, or without AVX2. Free with st_free_u8. */
 uint8_t*  st_repack(const uint8_t* w, int type, int64_t rows, int64_t cols);
 int       st_repack_type(int type);
+int       st_is_repacked(int type);                   /* a type st_repack makes (its memory is ours to free) */
 int64_t   st_row_bytes(int type, int64_t n);          /* bytes of n values of type */
 int       st_block_size(int type);
 const char* st_type_name(int type);

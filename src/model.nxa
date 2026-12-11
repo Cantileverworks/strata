@@ -235,6 +235,33 @@ fn cpu_repack(m: *Model) {
     }
 }
 
+// Frees what load, gpu_init and cpu_repack took: repacked weights, scratch, and
+// the GPU (the Vulkan device is shut down). The GGUF mapping is the caller's.
+fn release(m: *Model) {
+    if (sv_ready() != 0) { sv_shutdown(); }
+    m.n_gpu = 0;
+    for (l, m.n_layers) {
+        let L = &m.layers[l];
+        if (st_is_repacked(L.tq) != 0) { st_free_u8(L.wq); }
+        if (st_is_repacked(L.tk) != 0) { st_free_u8(L.wk); }
+        if (st_is_repacked(L.tv) != 0) { st_free_u8(L.wv); }
+        if (st_is_repacked(L.to) != 0) { st_free_u8(L.wo); }
+        if (st_is_repacked(L.tg) != 0) { st_free_u8(L.w_gate); }
+        if (st_is_repacked(L.tu) != 0) { st_free_u8(L.w_up); }
+        if (st_is_repacked(L.td) != 0) { st_free_u8(L.w_down); }
+    }
+    m.layers.clear();
+    m.n_layers = 0;
+    if (m.cap > 0) {
+        st_free_f32(m.x); st_free_f32(m.xb); st_free_f32(m.xb2); st_free_f32(m.q); st_free_f32(m.k);
+        st_free_f32(m.v); st_free_f32(m.att); st_free_f32(m.hb); st_free_f32(m.hb2); st_free_i32(m.pos);
+        st_free_f32(m.logits);
+        m.cap = 0;
+    }
+    if (m.kvh != null) { st_free_f32(m.kvh); m.kvh = null; }
+    if (m.rope_tab != null) { st_free_f32(m.rope_tab); m.rope_tab = null; }
+}
+
 priv fn alloc_scratch(m: *Model, n: int) {
     if (n <= m.cap) { return; }
     if (m.cap > 0) {
