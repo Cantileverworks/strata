@@ -163,6 +163,15 @@ void      st_rope_table(const int32_t* pos, int n_tok, int n_rot, float theta, f
                         const float* ff, float* out);
 int       st_env_int(const char* name, int fallback);  /* integer environment variable */
 
+/* ---- built-in tools ------------------------------------------------------- */
+/* Runs a command line in cwd, capturing stdout+stderr (at most max_out bytes);
+ * killed with everything it started after timeout_ms. */
+const char* st_run(const char* cmd, const char* cwd, int timeout_ms, int max_out);
+int       st_run_exit(void);                     /* its exit code; -1 timed out, -2 did not start */
+const char* st_realpath(const char* path);       /* canonical path with links resolved, "" if missing */
+const char* st_fmt_num(double x);                /* %.15g */
+int       st_utc_offset_min(void);               /* local time minus UTC */
+
 /* ---- JSON-constrained sampling (format json / schema, tool calls) --------- */
 int64_t   st_json_new(int n_vocab);                     /* every token disallowed until set */
 void      st_json_set_token(int64_t h, int id, const char* s, int n);  /* the token's bytes */

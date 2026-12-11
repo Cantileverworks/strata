@@ -27,6 +27,7 @@
 #include "chat.nxa"
 #include "registry.nxa"
 #include "api.nxa"
+#include "tools.nxa"
 
 let const VERSION: string = "0.1.0";
 
@@ -61,6 +62,8 @@ struct Opts {
     prompt_tokens: int = 512;  // bench
     port: int = 11435;         // serve
     origins: string;           // serve: browser origins allowed besides local pages
+    tools: string = "default"; // built-in tools: default (calc,time,files), all, none, or a list
+    tools_dir: string;         // folders the file and code tools work in (the current one by default)
     rest: []string;
 }
 
@@ -84,6 +87,25 @@ struct Stats {
     prompt_ms: float;
     gen_tok: int;
     gen_ms: float;
+    shown: int;      // bytes of the last reply printed so far
+}
+
+// Sampling and stopping for one request.
+struct Gen {
+    temp: float;
+    top_k: int;
+    top_p: float;
+    min_p: float;
+    repeat_penalty: float;
+    repeat_last_n: int;
+    seed: long;
+    n_predict: int;
+    stops: []string;
+    json: bool;           // the reply must be a JSON object (format / response_format)
+    schema: string;       // a JSON schema the reply should follow (asked for in the prompt)
+    tools: bool;          // tools were given: <tool_call> blocks are JSON-checked and parsed
+    tool_names: []string;
+    tool_params: []string;   // each tool's parameters schema, as JSON text
 }
 
 fn usage() {
@@ -124,6 +146,9 @@ fn usage() {
     io.println("  --prompt-tokens N     bench prompt length (512)");
     io.println("  -p, --port N          serve: port (11435; Ollama itself uses 11434)");
     io.println("  --origins LIST        serve: browser origins allowed besides local pages, comma-separated (* = any)");
+    io.println("  --tools LIST          built-in tools for chat and serve: calc, time, files, web, code;");
+    io.println("                        default = calc,time,files; all; none");
+    io.println("  --tools-dir DIRS      folders the files and code tools may use (the current folder)");
     io.println("  -v, --verbose         timings and memory after each answer");
 }
 
@@ -163,6 +188,8 @@ fn parse_args(args: []string): Result[Opts] {
         else if (a == "--prompt-tokens") { o.prompt_tokens = io.to_int(v); }
         else if (a == "-p" || a == "--port") { o.port = io.to_int(v); }
         else if (a == "--origins") { o.origins = v; }
+        else if (a == "--tools") { o.tools = v; }
+        else if (a == "--tools-dir") { o.tools_dir = v; }
         else { took = false; }
         if (took) {
             if (!has_val) { return err("option " + a + " needs a value"); }
@@ -307,6 +334,57 @@ fn generate(e: *Engine, s: *Sampler, n_max: int, echo: bool, st: *Stats): string
     return text;
 }
 
+// generate() for the chat with tools on: the reply streams to stdout, except
+// what may be a tool call (from "<tool_call>" on, or a reply that opens like
+// one: {, [, <, ```), which is held back until the calls are read.
+fn generate_tools(e: *Engine, s: *Sampler, n_max: int, st: *Stats): string {
+    let d = tokenizer.Detok {};
+    let text = "";
+    let tag = "<tool_call>";
+    let n = 0;
+    st.shown = 0;
+    let t0: float = st_now_ms();
+    while (n_max < 0 || n < n_max) {
+        let id = sampler.sample(s, e.m.logits, e.m.vocab, &e.kv.tokens);
+        if (tokenizer.is_stop(&e.tk, id)) { break; }
+        text += tokenizer.detok_push(&e.tk, &d, id);
+        n++;
+        let safe = len(text) - (len(tag) - 1);
+        let at = text.index_of(tag, 0);
+        if (at >= 0 && safe > at) { safe = at; }
+        if (st.shown == 0) {
+            let lead = text.trim();
+            if (lead == "" || lead[0] == '{' || lead[0] == '[' || lead[0] == '<' || lead[0] == '`') { safe = 0; }
+        }
+        if (safe > st.shown) {
+            io.print(text.substring(st.shown, safe - st.shown));
+            io.flush();
+            st.shown = safe;
+        }
+        let one = [id];
+        if (!model.eval(&e.m, &e.kv, one, false)) { break; }
+    }
+    st.gen_ms += st_now_ms() - t0;
+    st.gen_tok += n;
+    return text;
+}
+
+// A tool's result, shortened for the terminal.
+fn preview(res: string): string {
+    let lines = res.replace("\r", "").split("\n");
+    let out = "";
+    let k = 0;
+    for (l in lines) {
+        if (k == 4) { out += "\n    ..."; break; }
+        let t = l;
+        if (len(t) > 160) { t = t.substring(0, 160) + "..."; }
+        if (k > 0) { out += "\n"; }
+        out += "    " + t;
+        k++;
+    }
+    return out;
+}
+
 fn make_sampler(o: *Opts): Sampler {
     let c = sampler.Config {};
     c.temperature = o.temp;
@@ -394,8 +472,18 @@ fn save_session(e: *Engine, name: string, system: string, keep: int, msgs: []Mes
 }
 
 fn cmd_chat(o: *Opts): Result[void] {
+    let tc = tools.parse(o.tools, o.tools_dir)?;
+    tc.confirm = true;   // code runs only after a yes
     let e = load_engine(o)?;
     io.eprintln(term.dim(f"{e.m.name} on {device_line(&e)} | format {e.tp.name} | loaded in {e.load_ms:.0} ms"));
+    let tools_on = tools.any(&tc) && e.tp.format != chat.RAW;
+    let tdefs = tools.defs(&tc);
+    let tg = Gen {};   // for reading calls out of replies
+    if (tools_on) {
+        tg.tools = true;
+        for (n in tools.names(&tc)) { tg.tool_names.push(n); }
+        io.eprintln(term.dim("tools: " + tools.summary(&tc) + " (--tools to change)"));
+    }
     let s = make_sampler(o);
     let msgs: []Message;
     let system = o.system;
@@ -494,7 +582,13 @@ fn cmd_chat(o: *Opts): Result[void] {
             continue;
         }
         let first = e.kv.n == 0;
-        let text = chat.user_turn(&e.tp, system, msg, first);
+        let sys = system;
+        if (first && tools_on) {
+            if (sys == "") { sys = e.tp.default_system; }
+            if (sys != "") { sys += "\n\n"; }
+            sys += tools_prompt(tdefs);
+        }
+        let text = chat.user_turn(&e.tp, sys, msg, first);
         if (pending_end) { text = chat.end_turn(&e.tp) + text; }
         let st = Stats {};
         let fed = feed(&e, text, &st, true);
@@ -505,10 +599,46 @@ fn cmd_chat(o: *Opts): Result[void] {
             if (keep > e.kv.cfg.max_ctx / 4) { keep = e.kv.cfg.max_ctx / 4; }
             e.kv.cfg.keep = keep;
         }
-        let reply = generate(&e, &s, o.n_predict, true, &st);
+        msgs.push(Message { role: "user", content: msg });
+        let reply = "";
+        if (!tools_on) {
+            reply = generate(&e, &s, o.n_predict, true, &st);
+        } else {
+            // the model may call tools: run them, give it the results, let it go on
+            reply = generate_tools(&e, &s, o.n_predict, &st);
+            let rounds = 0;
+            while (true) {
+                let calls = json.array();
+                let content = find_calls(reply, &tg, &calls);
+                if (calls.len() == 0 || rounds >= MAX_TOOL_ROUNDS) {
+                    if (len(reply) > st.shown) { io.print(reply.substring(st.shown, -1)); }
+                    break;
+                }
+                if (len(content) > st.shown) { io.print(content.substring(st.shown, -1)); }
+                if (content != "") { io.println(""); }
+                msgs.push(Message { role: "assistant", content: reply });
+                let resp = "";
+                for (k, calls.len()) {
+                    let f = calls.get(k).get("function");
+                    let tn = f.get("name").as_string();
+                    io.println(term.color("  > " + tn + " " + json.stringify(f.get("arguments")), "cyan"));
+                    let res = tools.run(&tc, tn, f.get("arguments"));
+                    io.println(term.dim(preview(res)));
+                    if (resp != "") { resp += "\n"; }
+                    resp += "<tool_response>\n" + res + "\n</tool_response>";
+                }
+                msgs.push(Message { role: "tool", content: resp });
+                let more = chat.end_turn(&e.tp) + chat.user_turn(&e.tp, "", resp, false);
+                if (feed(&e, more, &st, true) < 0) {
+                    io.println(term.dim("the tool results do not fit the context (--ctx)"));
+                    break;
+                }
+                reply = generate_tools(&e, &s, o.n_predict, &st);
+                rounds++;
+            }
+        }
         io.println("");
         pending_end = true;
-        msgs.push(Message { role: "user", content: msg });
         msgs.push(Message { role: "assistant", content: reply });
         if (o.verbose) { io.eprintln(term.dim(stats_line(&e, &st))); }
         if (o.session != "") {
@@ -677,25 +807,9 @@ struct Server {
     requests: int;
     jc: long;            // JSON checker for constrained sampling (built on first use)
     jc_path: string;     // the model it was built for
+    tc: ToolCfg;         // built-in tools (--tools)
 }
 
-// Sampling and stopping for one request.
-struct Gen {
-    temp: float;
-    top_k: int;
-    top_p: float;
-    min_p: float;
-    repeat_penalty: float;
-    repeat_last_n: int;
-    seed: long;
-    n_predict: int;
-    stops: []string;
-    json: bool;           // the reply must be a JSON object (format / response_format)
-    schema: string;       // a JSON schema the reply should follow (asked for in the prompt)
-    tools: bool;          // tools were given: <tool_call> blocks are JSON-checked and parsed
-    tool_names: []string;
-    tool_params: []string;   // each tool's parameters schema, as JSON text
-}
 
 struct Outcome {
     text: string;
@@ -799,11 +913,11 @@ fn tool_fn(t: Json): Json {
 
 // The tools section of the system prompt, in Qwen 2.5's words (Hermes-style
 // <tool_call> tags, which other models follow too when told to).
-fn tools_prompt(tools: Json): string {
+fn tools_prompt(defs: Json): string {
     let s = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n";
     s += "You are provided with function signatures within <tools></tools> XML tags:\n<tools>";
-    for (i, tools.len()) {
-        let f = tool_fn(tools.get(i));
+    for (i, defs.len()) {
+        let f = tool_fn(defs.get(i));
         s += "\n{\"type\": \"function\", \"function\": {\"name\": " + json.stringify(json.string(f.get("name").as_string()));
         if (f.has("description")) { s += ", \"description\": " + py_json(f.get("description")); }
         if (f.has("parameters")) { s += ", \"parameters\": " + py_json(f.get("parameters")); }
@@ -1472,6 +1586,50 @@ fn oai_calls(calls: Json, stream: bool): Json {
     return arr;
 }
 
+let const MAX_TOOL_ROUNDS: int = 8;
+
+// What ends the system prompt: the tools, then a JSON schema to follow.
+fn extra_for(g: *Gen, tdefs: Json): string {
+    let extra = schema_prompt(g);
+    if (g.tools) {
+        if (extra != "") { extra = "\n\n" + extra; }
+        extra = tools_prompt(tdefs) + extra;
+    }
+    return extra;
+}
+
+// A streamed chunk saying a built-in tool ran: {"name", "arguments", "result"}
+// under message.strata_tool (Ollama) or delta.strata_tool (OpenAI).
+fn tool_chunk(kind: int, name: string, id: string, u: Json): string {
+    if (kind == K_CHAT) {
+        let msg = json.object();
+        msg.set("role", json.string("assistant"));
+        msg.set("content", json.string(""));
+        msg.set("strata_tool", u);
+        let j = json.object();
+        j.set("model", json.string(name));
+        j.set("created_at", json.string(api.now_iso()));
+        j.set("message", msg);
+        j.set("done", json.bool(false));
+        return json.stringify(j) + "\n";
+    }
+    let d = json.object();
+    d.set("strata_tool", u);
+    let c = json.object();
+    c.set("index", json.int(0));
+    c.set("delta", d);
+    c.set("finish_reason", json.null());
+    let j = json.object();
+    j.set("id", json.string(id));
+    j.set("object", json.string("chat.completion.chunk"));
+    j.set("created", json.of(time.unix()));
+    j.set("model", json.string(name));
+    let arr = json.array();
+    arr.push(c);
+    j.set("choices", arr);
+    return "data: " + json.stringify(j) + "\n\n";
+}
+
 fn ns(ms: float): Json { return json.of((long)(ms * 1000000.0)); }
 
 // The closing object of an Ollama reply (with the whole text when not streamed).
@@ -1532,20 +1690,38 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
     if (openai) { gen_openai(&g, j); } else { gen_ollama(&g, j.get("options")); }
     let fr = read_format(&g, j, openai);
     if (!fr.ok()) { return api.reply_error(req, 400, fr.error()); }
-    let tools = j.get("tools");
+    // the request's tools, then Strata's built-in ones it asks for with "strata_tools"
+    // (true for all that are on, or a list of names); Strata runs those itself
+    let tdefs = json.array();
+    let builtin: []string;
     if (kind == K_CHAT || kind == K_OAI_CHAT) {
-        if (tools.is_array() && tools.len() > 0) {
-            g.tools = true;
-            for (i, tools.len()) {
-                let tn = tool_fn(tools.get(i)).get("name").as_string();
-                if (tn == "") { return api.reply_error(req, 400, "every tool needs a function name"); }
-                g.tool_names.push(tn);
-                let tp = tool_fn(tools.get(i)).get("parameters");
-                if (tp.is_object()) { g.tool_params.push(json.stringify(tp)); } else { g.tool_params.push(""); }
+        let ut = j.get("tools");
+        if (ut.is_array()) { for (i, ut.len()) { tdefs.push(ut.get(i)); } }
+        let theirs: []string;
+        for (i, tdefs.len()) {
+            let tn = tool_fn(tdefs.get(i)).get("name").as_string();
+            if (tn == "") { return api.reply_error(req, 400, "every tool needs a function name"); }
+            theirs.push(tn);
+        }
+        let want = j.get("strata_tools");
+        let sdefs = tools.defs(&srv.tc);
+        for (i, sdefs.len()) {
+            let sn = tool_fn(sdefs.get(i)).get("name").as_string();
+            if (theirs.contains(sn)) { continue; }   // the request's own tool of that name wins
+            let asked = want.is_bool() && want.as_bool();
+            if (want.is_array()) {
+                for (k, want.len()) { if (want.get(k).as_string() == sn) { asked = true; } }
             }
+            if (asked) { builtin.push(sn); tdefs.push(sdefs.get(i)); }
+        }
+        for (i, tdefs.len()) {
+            g.tools = true;
+            g.tool_names.push(tool_fn(tdefs.get(i)).get("name").as_string());
+            let tp = tool_fn(tdefs.get(i)).get("parameters");
+            if (tp.is_object()) { g.tool_params.push(json.stringify(tp)); } else { g.tool_params.push(""); }
         }
         // "none" leaves the tools out of the prompt
-        if (j.get("tool_choice").is_string() && j.get("tool_choice").as_string() == "none") { g.tools = false; }
+        if (j.get("tool_choice").is_string() && j.get("tool_choice").as_string() == "none") { g.tools = false; builtin.clear(); }
     }
 
     // the prompt text
@@ -1578,12 +1754,7 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
             return api.reply_error(req, 400, "suffix (fill-in-the-middle) is not supported");
         }
     } else {
-        let extra = schema_prompt(&g);
-        if (g.tools) {
-            if (extra != "") { extra = "\n\n" + extra; }
-            extra = tools_prompt(tools) + extra;
-        }
-        let r = render_chat(&e.tp, j.get("messages"), extra);
+        let r = render_chat(&e.tp, j.get("messages"), extra_for(&g, tdefs));
         if (!r.ok()) { return api.reply_error(req, 400, r.error()); }
         text = r.value();
     }
@@ -1596,7 +1767,70 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
         if (openai) { ctype = "text/event-stream"; }
         st = api.begin_stream(req, ctype);
     }
-    let oc = complete(srv, text, &g, kind, name, id, &st, streaming);
+    // Generate; when the model calls built-in tools, run them, add the calls and
+    // their results to the conversation, and let it go on (up to MAX_TOOL_ROUNDS times)
+    let oc = Outcome { reason: "stop" };
+    let used = json.array();
+    let rp_calls = json.array();
+    let rp_content = "";
+    let msgs = j.get("messages");
+    let round = 0;
+    while (true) {
+        let o1 = complete(srv, text, &g, kind, name, id, &st, streaming);
+        oc.prompt_n += o1.prompt_n;
+        oc.prompt_ms += o1.prompt_ms;
+        oc.gen_n += o1.gen_n;
+        oc.gen_ms += o1.gen_ms;
+        oc.prompt_total = o1.prompt_total;
+        oc.reason = o1.reason;
+        oc.error = o1.error;
+        oc.text = o1.text;
+        if (oc.error != "") { break; }
+        let rp = split_reply(o1.text, &g);
+        rp_content = rp.get("content").as_string();
+        let calls = rp.get("calls");
+        if (streaming && g.tools && o1.reason != "disconnected" && len(rp_content) > o1.emitted) {
+            api.send(&st, chunk_for(kind, name, id, rp_content.substring(o1.emitted, -1), o1.emitted == 0));
+        }
+        let mine = json.array();
+        let theirs = json.array();
+        for (i, calls.len()) {
+            if (builtin.contains(calls.get(i).get("function").get("name").as_string())) { mine.push(calls.get(i)); }
+            else { theirs.push(calls.get(i)); }
+        }
+        rp_calls = theirs;
+        // the client's own calls go back to it; so does a reply cut short
+        if (mine.len() == 0 || theirs.len() > 0 || o1.reason != "stop" || round >= MAX_TOOL_ROUNDS) { break; }
+        let am = json.object();
+        am.set("role", json.string("assistant"));
+        am.set("content", json.string(rp_content));
+        am.set("tool_calls", mine);
+        msgs.push(am);
+        for (k, mine.len()) {
+            let f = mine.get(k).get("function");
+            let tn = f.get("name").as_string();
+            let t1: float = st_now_ms();
+            let res = tools.run(&srv.tc, tn, f.get("arguments"));
+            let tms: float = st_now_ms() - t1;
+            let targs = json.stringify(f.get("arguments"));
+            io.eprintln(term.dim(f"  tool {tn}({targs}): {len(res)} bytes in {tms:.0} ms"));
+            let tm = json.object();
+            tm.set("role", json.string("tool"));
+            tm.set("content", json.string(res));
+            msgs.push(tm);
+            let u = json.object();
+            u.set("name", json.string(tn));
+            u.set("arguments", f.get("arguments"));
+            u.set("result", json.string(res));
+            used.push(u);
+            if (streaming && !api.send(&st, tool_chunk(kind, name, id, u))) { oc.reason = "disconnected"; }
+        }
+        if (oc.reason == "disconnected") { break; }
+        let r2 = render_chat(&e.tp, msgs, extra_for(&g, tdefs));
+        if (!r2.ok()) { oc.error = r2.error(); break; }
+        text = r2.value();
+        round++;
+    }
     let total_ms: float = st_now_ms() - t0;
     if (oc.error.starts_with("the GPU failed")) {
         io.eprintln(term.color(oc.error + "; the model is reloaded on the next request", "yellow"));
@@ -1613,13 +1847,7 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
     }
     let finish = oc.reason;
     if (finish == "disconnected") { finish = "stop"; }
-    let rp = split_reply(oc.text, &g);
-    let rp_calls = rp.get("calls");
-    let rp_content = rp.get("content").as_string();
     let has_calls = rp_calls.len() > 0;
-    if (streaming && g.tools && oc.reason != "disconnected" && len(rp_content) > oc.emitted) {
-        api.send(&st, chunk_for(kind, name, id, rp_content.substring(oc.emitted, -1), oc.emitted == 0));
-    }
 
     if (!openai) {
         if (streaming) {
@@ -1640,7 +1868,9 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
             api.end_stream(&st);
             return 200;
         }
-        return api.reply_json(req, 200, ollama_final(kind, name, &oc, rp_content, rp_calls, total_ms, load_ms));
+        let fin = ollama_final(kind, name, &oc, rp_content, rp_calls, total_ms, load_ms);
+        if (used.len() > 0) { fin.set("strata_tools", used); }
+        return api.reply_json(req, 200, fin);
     }
     if (has_calls) { finish = "tool_calls"; }
 
@@ -1705,6 +1935,7 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
     arr.push(c);
     rj.set("choices", arr);
     rj.set("usage", oai_usage(&oc));
+    if (used.len() > 0) { rj.set("strata_tools", used); }
     return api.reply_json(req, 200, rj);
 }
 
@@ -1894,6 +2125,7 @@ fn cmd_serve(o: *Opts): Result[void] {
             if (p != "") { srv.origins.push(p); }
         }
     }
+    srv.tc = tools.parse(o.tools, o.tools_dir)?;
     if (o.model != "") { ensure_model(&srv, o.model)?; }
     let lr = http.localhost(o.port);
     if (!lr.ok()) {
@@ -1904,6 +2136,7 @@ fn cmd_serve(o: *Opts): Result[void] {
     io.eprintln(f"  Chat in your browser: http://127.0.0.1:{hs.port}/");
     io.eprintln(term.dim("  Ollama: /api/generate /api/chat /api/tags /api/show /api/ps /api/version"));
     io.eprintln(term.dim("  OpenAI: /v1/chat/completions /v1/completions /v1/models"));
+    io.eprintln(term.dim("  Built-in tools (browser chat, and requests with \"strata_tools\": true): " + tools.summary(&srv.tc)));
     if (!srv.loaded) { io.eprintln(term.dim("  no model loaded yet; the first request loads the one it names")); }
     while (true) {
         let r = http.accept(hs);

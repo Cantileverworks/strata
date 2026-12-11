@@ -1,0 +1,748 @@
+// Built-in tools: things Strata does itself when a model asks for them, so a
+// model can get exact arithmetic, the date, files from a folder the user shares,
+// web pages, and (when allowed) the output of code it writes.
+//
+//   calc   calculate(expression)
+//   time   get_time()
+//   files  list_files(path), read_file(path, offset)   read-only, inside the shared folders
+//   web    fetch_url(url)                              http/https, the page as text
+//   code   run_code(language, code)                    Python or the shell; killed after 30 s
+//
+// The terminal chat and the browser chat use them; API requests opt in with
+// "strata_tools". Which ones exist is set when Strata starts (--tools).
+
+#include <std/io>
+#include <std/file>
+#include <std/os>
+#include <std/json>
+#include <std/time>
+#include <std/math>
+#include <std/network>
+#include "native/strata_native.h"
+
+let const READ_CHUNK: int = 6000;     // bytes of a file per read_file call
+let const PAGE_CHARS: int = 6000;     // bytes of page text from fetch_url
+let const RUN_TIMEOUT_MS: int = 30000;
+let const RUN_MAX_OUT: int = 16000;
+
+struct ToolCfg {
+    calc: bool;
+    clock: bool;
+    files: bool;
+    web: bool;
+    code: bool;
+    roots: []string;     // folders the file tools may read (canonical paths)
+    confirm: bool;       // ask before running code (the terminal chat)
+}
+
+// --tools LIST (default, all, none, or names: calc,time,files,web,code) and
+// --tools-dir DIRS (comma-separated; the current folder by default).
+fn parse(list: string, dirs: string): Result[ToolCfg] {
+    let c = ToolCfg {};
+    let l = list.lower().trim();
+    if (l == "" || l == "default") { l = "calc,time,files"; }
+    if (l == "all") { l = "calc,time,files,web,code"; }
+    if (l != "none") {
+        for (p in l.split(",")) {
+            let n = p.trim();
+            if (n == "calc" || n == "calculator" || n == "math") { c.calc = true; }
+            else if (n == "time" || n == "clock" || n == "date") { c.clock = true; }
+            else if (n == "files" || n == "file" || n == "fs") { c.files = true; }
+            else if (n == "web" || n == "fetch" || n == "http") { c.web = true; }
+            else if (n == "code" || n == "run" || n == "python" || n == "shell") { c.code = true; }
+            else if (n != "") { return err("unknown tool '" + n + "' (calc, time, files, web, code; or default, all, none)"); }
+        }
+    }
+    if (c.files || c.code) {
+        let ds = dirs;
+        if (ds.trim() == "") { ds = os.cwd(); }
+        for (d in ds.split(",")) {
+            if (d.trim() == "") { continue; }
+            let real: string = st_realpath(d.trim());
+            if (real == "" || file.isdir(real) == 0) { return err("--tools-dir: no such folder '" + d.trim() + "'"); }
+            c.roots.push(real);
+        }
+    }
+    return ok(c);
+}
+
+fn names(c: *ToolCfg): []string {
+    let n: []string;
+    if (c.calc) { n.push("calculate"); }
+    if (c.clock) { n.push("get_time"); }
+    if (c.files) { n.push("list_files"); n.push("read_file"); }
+    if (c.web) { n.push("fetch_url"); }
+    if (c.code) { n.push("run_code"); }
+    return n;
+}
+
+fn any(c: *ToolCfg): bool { return len(names(c)) > 0; }
+
+fn has(c: *ToolCfg, name: string): bool { return names(c).contains(name); }
+
+// One line for startup messages: which tools, and where files come from.
+fn summary(c: *ToolCfg): string {
+    let n = names(c);
+    if (len(n) == 0) { return "none"; }
+    let s = "";
+    for (i, len(n)) { if (i > 0) { s += ", "; } s += n[i]; }
+    if ((c.files || c.code) && len(c.roots) > 0) {
+        s += " (folder: ";
+        for (i, len(c.roots)) { if (i > 0) { s += ", "; } s += c.roots[i]; }
+        s += ")";
+    }
+    return s;
+}
+
+priv fn def(name: string, desc: string, params: string): Json {
+    let f = json.object();
+    f.set("name", json.string(name));
+    f.set("description", json.string(desc));
+    f.set("parameters", json.parse(params));
+    let t = json.object();
+    t.set("type", json.string("function"));
+    t.set("function", f);
+    return t;
+}
+
+// The tool definitions, in OpenAI's format, for the tools that are on.
+fn defs(c: *ToolCfg): Json {
+    let a = json.array();
+    if (c.calc) {
+        a.push(def("calculate", "Evaluate a math expression exactly. Use it for any arithmetic instead of working it out yourself. Supports + - * / % ^, parentheses, n!, sqrt, cbrt, abs, exp, ln, log10, log2, log(x, base), sin, cos, tan, asin, acos, atan, atan2 (radians), floor, ceil, round, min, max, pow, hypot, pi, e.",
+            "{\"type\": \"object\", \"properties\": {\"expression\": {\"type\": \"string\", \"description\": \"for example (17.5 * 3) / sqrt(2)\"}}, \"required\": [\"expression\"]}"));
+    }
+    if (c.clock) {
+        a.push(def("get_time", "Get the current local date, time, weekday and time zone.",
+            "{\"type\": \"object\", \"properties\": {}}"));
+    }
+    if (c.files) {
+        a.push(def("list_files", "List the files and folders in the folder the user has shared, or in a folder inside it.",
+            "{\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"a folder relative to the shared folder; . for the top\"}}}"));
+        a.push(def("read_file", "Read a text file from the shared folder. Long files come in parts: call again with the offset it gives to read on.",
+            "{\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"a file relative to the shared folder\"}, \"offset\": {\"type\": \"integer\", \"description\": \"byte to start at (0 by default)\"}}, \"required\": [\"path\"]}"));
+    }
+    if (c.web) {
+        a.push(def("fetch_url", "Fetch a web page (http or https) and return its text.",
+            "{\"type\": \"object\", \"properties\": {\"url\": {\"type\": \"string\"}}, \"required\": [\"url\"]}"));
+    }
+    if (c.code) {
+        a.push(def("run_code", "Run a short program and return what it prints. python is Python 3; shell is PowerShell on Windows and sh elsewhere. It runs in the shared folder and is stopped after 30 seconds.",
+            "{\"type\": \"object\", \"properties\": {\"language\": {\"enum\": [\"python\", \"shell\"]}, \"code\": {\"type\": \"string\"}}, \"required\": [\"language\", \"code\"]}"));
+    }
+    return a;
+}
+
+// Runs one call. The result is text for the model; failures start with "error:".
+fn run(c: *ToolCfg, name: string, args: Json): string {
+    if (!has(c, name)) { return "error: there is no tool called " + name; }
+    if (name == "calculate") { return calculate(arg(args, "expression")); }
+    if (name == "get_time") { return now_text(); }
+    if (name == "list_files") { return list_files(c, arg(args, "path")); }
+    if (name == "read_file") {
+        let off = 0;
+        if (args.get("offset").is_number()) { off = args.get("offset").as_int(); }
+        else if (args.get("offset").is_string()) { off = io.to_int(args.get("offset").as_string()); }
+        return read_file(c, arg(args, "path"), off);
+    }
+    if (name == "fetch_url") { return fetch_url(arg(args, "url")); }
+    if (name == "run_code") { return run_code(c, arg(args, "language"), arg(args, "code")); }
+    return "error: there is no tool called " + name;
+}
+
+// A string argument (models sometimes send numbers where strings belong).
+priv fn arg(args: Json, key: string): string {
+    let v = args.get(key);
+    if (v.is_string()) { return v.as_string(); }
+    if (v.is_null()) { return ""; }
+    return json.stringify(v);
+}
+
+// ---- calculate ----
+
+struct Calc {
+    s: string;
+    i: int;
+    err: string;
+}
+
+priv fn c_skip(c: *Calc) {
+    while (c.i < len(c.s) && (c.s[c.i] == ' ' || c.s[c.i] == '\t' || c.s[c.i] == '\n' || c.s[c.i] == '\r')) { c.i++; }
+}
+
+priv fn c_at(c: *Calc, ch: char): bool {
+    c_skip(c);
+    return c.i < len(c.s) && c.s[c.i] == ch;
+}
+
+priv fn c_fail(c: *Calc, msg: string): float {
+    if (c.err == "") { c.err = msg; }
+    return 0.0;
+}
+
+priv fn is_digit(ch: char): bool { return ch >= '0' && ch <= '9'; }
+priv fn is_alpha(ch: char): bool { return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'; }
+
+priv fn c_expr(c: *Calc): float {
+    let v = c_term(c);
+    while (c.err == "") {
+        if (c_at(c, '+')) { c.i++; v = v + c_term(c); }
+        else if (c_at(c, '-')) { c.i++; v = v - c_term(c); }
+        else { break; }
+    }
+    return v;
+}
+
+priv fn c_term(c: *Calc): float {
+    let v = c_unary(c);
+    while (c.err == "") {
+        if (c_at(c, '*') && !(c.i + 1 < len(c.s) && c.s[c.i + 1] == '*')) { c.i++; v = v * c_unary(c); }
+        else if (c_at(c, '/')) { c.i++; v = v / c_unary(c); }
+        else if (c_at(c, '%')) { c.i++; v = math.mod(v, c_unary(c)); }
+        else { break; }
+    }
+    return v;
+}
+
+priv fn c_unary(c: *Calc): float {
+    if (c_at(c, '-')) { c.i++; return -c_unary(c); }
+    if (c_at(c, '+')) { c.i++; return c_unary(c); }
+    return c_power(c);
+}
+
+priv fn c_power(c: *Calc): float {
+    let b = c_postfix(c);
+    if (c_at(c, '^')) { c.i++; return math.pow(b, c_unary(c)); }
+    if (c_at(c, '*') && c.i + 1 < len(c.s) && c.s[c.i + 1] == '*') { c.i += 2; return math.pow(b, c_unary(c)); }
+    return b;
+}
+
+priv fn c_postfix(c: *Calc): float {
+    let v = c_primary(c);
+    while (c.err == "" && c_at(c, '!')) {
+        c.i++;
+        if (v < 0.0 || v > 170.0 || math.floor(v) != v) { return c_fail(c, "factorial needs a whole number from 0 to 170"); }
+        let r = 1.0;
+        let k = 2.0;
+        while (k <= v) { r = r * k; k = k + 1.0; }
+        v = r;
+    }
+    return v;
+}
+
+priv fn c_primary(c: *Calc): float {
+    c_skip(c);
+    if (c.i >= len(c.s)) { return c_fail(c, "the expression ends too soon"); }
+    let ch = c.s[c.i];
+    if (ch == '(') {
+        c.i++;
+        let v = c_expr(c);
+        if (!c_at(c, ')')) { return c_fail(c, "a ( is not closed"); }
+        c.i++;
+        return v;
+    }
+    if (is_digit(ch) || ch == '.') {
+        let st = c.i;
+        while (c.i < len(c.s) && (is_digit(c.s[c.i]) || c.s[c.i] == '.' || c.s[c.i] == '_')) { c.i++; }
+        // an exponent: 1e5, 2.5E-3
+        if (c.i < len(c.s) && (c.s[c.i] == 'e' || c.s[c.i] == 'E')) {
+            let j = c.i + 1;
+            if (j < len(c.s) && (c.s[j] == '+' || c.s[j] == '-')) { j++; }
+            if (j < len(c.s) && is_digit(c.s[j])) {
+                c.i = j;
+                while (c.i < len(c.s) && is_digit(c.s[c.i])) { c.i++; }
+            }
+        }
+        let txt = c.s.substring(st, c.i - st).replace("_", "");
+        let r = io.parse_float(txt);
+        if (!r.ok()) { return c_fail(c, "not a number: " + txt); }
+        return r.value();
+    }
+    if (is_alpha(ch)) {
+        let st = c.i;
+        while (c.i < len(c.s) && (is_alpha(c.s[c.i]) || is_digit(c.s[c.i]))) { c.i++; }
+        let id = c.s.substring(st, c.i - st).lower();
+        if (c_at(c, '(')) {
+            c.i++;
+            let a: []float;
+            if (!c_at(c, ')')) {
+                a.push(c_expr(c));
+                while (c.err == "" && c_at(c, ',')) { c.i++; a.push(c_expr(c)); }
+            }
+            if (!c_at(c, ')')) { return c_fail(c, "a ( is not closed after " + id); }
+            c.i++;
+            return c_call(c, id, a);
+        }
+        if (id == "pi") { return math.pi; }
+        if (id == "e") { return math.e; }
+        if (id == "tau") { return math.tau; }
+        if (id == "inf") { return math.inf; }
+        return c_fail(c, "unknown name '" + id + "'");
+    }
+    return c_fail(c, "unexpected '" + c.s.substring(c.i, 1) + "'");
+}
+
+priv fn c_call(c: *Calc, f: string, a: []float): float {
+    let n = len(a);
+    if (n == 1) {
+        let x = a[0];
+        if (f == "sqrt") { return math.sqrt(x); }
+        if (f == "cbrt") { return math.cbrt(x); }
+        if (f == "abs") { return math.abs(x); }
+        if (f == "exp") { return math.exp(x); }
+        if (f == "ln" || f == "log") { return math.log(x); }
+        if (f == "log10") { return math.log10(x); }
+        if (f == "log2") { return math.log2(x); }
+        if (f == "sin") { return math.sin(x); }
+        if (f == "cos") { return math.cos(x); }
+        if (f == "tan") { return math.tan(x); }
+        if (f == "asin") { return math.asin(x); }
+        if (f == "acos") { return math.acos(x); }
+        if (f == "atan") { return math.atan(x); }
+        if (f == "sinh") { return math.sinh(x); }
+        if (f == "cosh") { return math.cosh(x); }
+        if (f == "tanh") { return math.tanh(x); }
+        if (f == "floor") { return math.floor(x); }
+        if (f == "ceil") { return math.ceil(x); }
+        if (f == "round") { return math.round(x); }
+        if (f == "trunc") { return math.trunc(x); }
+        if (f == "deg" || f == "degrees") { return math.deg(x); }
+        if (f == "rad" || f == "radians") { return math.rad(x); }
+    }
+    if (n == 2) {
+        if (f == "log") { return math.log(a[0]) / math.log(a[1]); }
+        if (f == "pow") { return math.pow(a[0], a[1]); }
+        if (f == "atan2") { return math.atan2(a[0], a[1]); }
+        if (f == "hypot") { return math.hypot(a[0], a[1]); }
+        if (f == "mod") { return math.mod(a[0], a[1]); }
+        if (f == "round") {
+            let p = math.pow(10.0, a[1]);
+            return math.round(a[0] * p) / p;
+        }
+    }
+    if (n >= 1 && (f == "min" || f == "max")) {
+        let v = a[0];
+        for (x in a) {
+            if (f == "min" && x < v) { v = x; }
+            if (f == "max" && x > v) { v = x; }
+        }
+        return v;
+    }
+    return c_fail(c, f"unknown function {f} with {n} argument(s)");
+}
+
+fn calculate(expr: string): string {
+    if (expr.trim() == "") { return "error: no expression"; }
+    // what models often write: ×, ÷, −, and ** for powers
+    let s = expr.replace("×", "*").replace("÷", "/").replace("−", "-").replace("·", "*");
+    // and code-style names: Math.pow(3, 7), math.sqrt(2), np.exp(1)
+    for (pre in ["Math.", "math.", "numpy.", "np."]) { s = s.replace(pre, ""); }
+    let c = Calc { s: s };
+    let v = c_expr(&c);
+    c_skip(&c);
+    if (c.err == "" && c.i < len(c.s)) { c.err = "unexpected '" + c.s.substring(c.i, -1) + "'"; }
+    if (c.err != "") { return "error: " + c.err + ". Call calculate again with plain math, such as (48271 * 9177) - 3^7 or sqrt(2) / 2."; }
+    if (v != v) { return "error: the result is not a number (for example the square root of a negative number)"; }
+    if (v > 1.0e308 || v < -1.0e308) { return "error: the result is infinite (division by zero?)"; }
+    let r: string = st_fmt_num(v);
+    // a double holds integers exactly only up to 2^53; past that, say so
+    if (math.abs(v) >= 9007199254740992.0) { r += " (approximate: past 15 significant digits)"; }
+    return r;
+}
+
+// ---- get_time ----
+
+priv fn pad2(n: int): string {
+    if (n < 10) { return f"0{n}"; }
+    return f"{n}";
+}
+
+fn now_text(): string {
+    let off = st_utc_offset_min();
+    let sign = "+";
+    if (off < 0) { sign = "-"; off = -off; }
+    let hh = off / 60;
+    let mm = off % 60;
+    let tz = "UTC" + sign + pad2(hh) + ":" + pad2(mm);
+    return time.format("%A, %Y-%m-%d %H:%M:%S") + " local time (" + tz + "); " + time.format_utc("%Y-%m-%d %H:%M") + " UTC";
+}
+
+// ---- list_files, read_file ----
+
+priv fn windows(): bool { return os.path_sep() == "\\"; }
+
+priv fn same_or_under(p: string, root: string): bool {
+    let a = p;
+    let b = root;
+    if (windows()) { a = a.lower(); b = b.lower(); }
+    if (a == b) { return true; }
+    let sep = os.path_sep();
+    if (b.ends_with(sep)) { return a.starts_with(b); }
+    return a.starts_with(b + sep);
+}
+
+priv fn is_absolute(p: string): bool {
+    if (p.starts_with("/") || p.starts_with("\\")) { return true; }
+    return len(p) >= 2 && p[1] == ':';
+}
+
+// A path the model gave, resolved inside a shared folder (links followed), or an error.
+priv fn resolve(c: *ToolCfg, p0: string): Result[string] {
+    if (len(c.roots) == 0) { return err("no folder is shared"); }
+    let p = p0.trim();
+    if (p == "" || p == "/" || p == "\\") { p = "."; }
+    let cand = p;
+    if (!is_absolute(p)) { cand = file.join(c.roots[0], p); }
+    let real: string = st_realpath(cand);
+    if (real == "") { return err("no such file or folder: " + p0); }
+    for (r in c.roots) { if (same_or_under(real, r)) { return ok(real); } }
+    return err(p0 + " is outside the shared folder (" + c.roots[0] + ")");
+}
+
+// The path as the model should write it: relative to its shared folder.
+priv fn shown(c: *ToolCfg, real: string): string {
+    for (r in c.roots) {
+        if (same_or_under(real, r)) {
+            if (len(real) == len(r)) { return "."; }
+            let rest = real.substring(len(r), -1);
+            while (rest.starts_with("/") || rest.starts_with("\\")) { rest = rest.substring(1, -1); }
+            return rest.replace("\\", "/");
+        }
+    }
+    return real;
+}
+
+priv fn size_text(b: long): string {
+    if (b < 1024) { return f"{b} B"; }
+    let k = (float)b / 1024.0;
+    if (k < 1024.0) { return f"{k:.1} KB"; }
+    let m = k / 1024.0;
+    if (m < 1024.0) { return f"{m:.1} MB"; }
+    let g = m / 1024.0;
+    return f"{g:.1} GB";
+}
+
+fn list_files(c: *ToolCfg, path: string): string {
+    let r = resolve(c, path);
+    if (!r.ok()) { return "error: " + r.error(); }
+    let dir = r.value();
+    if (file.isdir(dir) == 0) { return "error: " + path + " is a file; use read_file"; }
+    let names = file.list(dir);
+    names.sort();
+    let dirs: []string;
+    let files: []string;
+    for (n in names) {
+        if (n == "." || n == "..") { continue; }
+        let full = file.join(dir, n);
+        if (file.isdir(full) == 1) { dirs.push(n + "/"); }
+        else { files.push(n + "  " + size_text(file.size(full))); }
+    }
+    let total = len(dirs) + len(files);
+    let out = shown(c, dir) + f" ({len(dirs)} folders, {len(files)} files):\n";
+    let shown_n = 0;
+    for (d in dirs) { if (shown_n < 300) { out += d + "\n"; shown_n++; } }
+    for (f in files) { if (shown_n < 300) { out += f + "\n"; shown_n++; } }
+    if (total > shown_n) { out += f"... and {total - shown_n} more\n"; }
+    return out;
+}
+
+// The end of a cut at most `want` bytes from `from`, moved back off the middle of a UTF-8 character.
+priv fn utf8_cut(s: string, from: int, want: int): int {
+    let end = from + want;
+    if (end >= len(s)) { return len(s); }
+    while (end > from && ((int)s[end] & 0xC0) == 0x80) { end--; }
+    return end;
+}
+
+fn read_file(c: *ToolCfg, path: string, offset: int): string {
+    if (path.trim() == "") { return "error: no path"; }
+    let r = resolve(c, path);
+    if (!r.ok()) { return "error: " + r.error(); }
+    let p = r.value();
+    if (file.isdir(p) == 1) { return "error: " + path + " is a folder; use list_files"; }
+    let size = file.size(p);
+    if (size > 64 * 1048576) { return f"error: {path} is {size_text(size)}, too big to read"; }
+    let data = file.read(p);
+    let probe = len(data);
+    if (probe > 8192) { probe = 8192; }
+    for (i, probe) {
+        if ((int)data[i] == 0) { return f"error: {path} is a binary file ({size_text(size)}), not text"; }
+    }
+    let from = offset;
+    if (from < 0) { from = 0; }
+    if (from >= len(data) && len(data) > 0) { return f"error: offset {from} is past the end ({len(data)} bytes)"; }
+    // start on a character boundary
+    while (from < len(data) && ((int)data[from] & 0xC0) == 0x80) { from++; }
+    let end = utf8_cut(data, from, READ_CHUNK);
+    let out = "";
+    if (from > 0) { out += f"[{shown(c, p)}, from byte {from} of {len(data)}]\n"; }
+    out += data.substring(from, end - from);
+    if (end < len(data)) {
+        out += f"\n[{len(data) - end} more bytes: call read_file with offset {end} to read on]";
+    }
+    return out;
+}
+
+// ---- fetch_url ----
+
+// Hosts that are this machine or its local network: not fetched, so a page
+// cannot steer the model into the user's router or local services.
+priv fn local_host(h0: string): bool {
+    let h = h0.lower();
+    if (h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") || h == "0.0.0.0") { return true; }
+    if (h.starts_with("[")) { return true; }   // IPv6 literals: ::1, fc00::, fe80:: and the like
+    if (h.starts_with("127.") || h.starts_with("10.") || h.starts_with("192.168.") || h.starts_with("169.254.") || h.starts_with("0.")) { return true; }
+    if (h.starts_with("172.")) {
+        let parts = h.split(".");
+        if (len(parts) > 1) {
+            let b = io.to_int(parts[1]);
+            if (b >= 16 && b <= 31) { return true; }
+        }
+    }
+    return false;
+}
+
+priv fn utf8_of(cp: int): string {
+    let s = "";
+    if (cp < 0x80) { s += (char)cp; }
+    else if (cp < 0x800) { s += (char)(0xC0 | (cp >> 6)); s += (char)(0x80 | (cp & 63)); }
+    else if (cp < 0x10000) { s += (char)(0xE0 | (cp >> 12)); s += (char)(0x80 | ((cp >> 6) & 63)); s += (char)(0x80 | (cp & 63)); }
+    else { s += (char)(0xF0 | (cp >> 18)); s += (char)(0x80 | ((cp >> 12) & 63)); s += (char)(0x80 | ((cp >> 6) & 63)); s += (char)(0x80 | (cp & 63)); }
+    return s;
+}
+
+priv fn entity(name: string): string {
+    if (name == "amp") { return "&"; }
+    if (name == "lt") { return "<"; }
+    if (name == "gt") { return ">"; }
+    if (name == "quot") { return "\""; }
+    if (name == "apos") { return "'"; }
+    if (name == "nbsp") { return " "; }
+    if (name == "mdash") { return utf8_of(0x2014); }
+    if (name == "ndash") { return utf8_of(0x2013); }
+    if (name == "hellip") { return utf8_of(0x2026); }
+    if (name == "copy") { return utf8_of(0xA9); }
+    if (name == "rsquo" || name == "lsquo") { return "'"; }
+    if (name == "rdquo" || name == "ldquo") { return "\""; }
+    if (name.starts_with("#x") || name.starts_with("#X")) {
+        let v = 0;
+        for (i, len(name) - 2) {
+            let ch = name[i + 2];
+            let d = -1;
+            if (ch >= '0' && ch <= '9') { d = (int)ch - 48; }
+            else if (ch >= 'a' && ch <= 'f') { d = (int)ch - 87; }
+            else if (ch >= 'A' && ch <= 'F') { d = (int)ch - 55; }
+            if (d < 0) { return ""; }
+            v = v * 16 + d;
+        }
+        if (v > 0 && v < 0x110000) { return utf8_of(v); }
+        return "";
+    }
+    if (name.starts_with("#")) {
+        let v = io.to_int(name.substring(1, -1));
+        if (v > 0 && v < 0x110000) { return utf8_of(v); }
+    }
+    return "";
+}
+
+// The readable text of an HTML page: scripts, styles and tags out, blocks on lines of their own.
+fn html_text(html: string): string {
+    let low = html.lower();
+    let out = "";
+    let i = 0;
+    let n = len(html);
+    while (i < n) {
+        let ch = html[i];
+        if (ch == '<') {
+            if (low.substring(i, 4) == "<!--") {
+                let e = low.index_of("-->", i + 4);
+                if (e < 0) { break; }
+                i = e + 3;
+                continue;
+            }
+            // the tag's name
+            let j = i + 1;
+            if (j < n && html[j] == '/') { j++; }
+            let st = j;
+            while (j < n && ((low[j] >= 'a' && low[j] <= 'z') || (low[j] >= '0' && low[j] <= '9'))) { j++; }
+            let tag = low.substring(st, j - st);
+            let close = st > i + 1;
+            let e = html.index_of(">", j);
+            if (e < 0) { break; }
+            if (!close && (tag == "script" || tag == "style" || tag == "noscript" || tag == "svg" || tag == "template" || tag == "head")) {
+                let endtag = low.index_of("</" + tag, e);
+                if (endtag < 0) { break; }
+                let e2 = html.index_of(">", endtag);
+                if (e2 < 0) { break; }
+                i = e2 + 1;
+                continue;
+            }
+            if (tag == "br" || tag == "p" || tag == "div" || tag == "tr" || tag == "ul" || tag == "ol" || tag == "table" || tag == "section" || tag == "article" || tag == "header" || tag == "footer" || tag == "blockquote" || tag == "pre" || (len(tag) == 2 && tag[0] == 'h' && tag[1] >= '1' && tag[1] <= '6')) {
+                out += "\n";
+            } else if (tag == "li" && !close) {
+                out += "\n- ";
+            } else if ((tag == "td" || tag == "th") && !close) {
+                out += " | ";
+            }
+            i = e + 1;
+            continue;
+        }
+        if (ch == '&') {
+            let e = html.index_of(";", i);
+            if (e > i && e - i <= 10) {
+                let rep = entity(html.substring(i + 1, e - i - 1));
+                if (rep != "") { out += rep; i = e + 1; continue; }
+            }
+        }
+        out += ch;
+        i++;
+    }
+    // tidy: spaces collapsed, at most one blank line in a row
+    let lines = out.replace("\r", "").replace("\t", " ").split("\n");
+    let res = "";
+    let blank = 0;
+    for (l in lines) {
+        let t = l.trim();
+        while (t.contains("  ")) { t = t.replace("  ", " "); }
+        if (t == "" || t == "|" || t == "-") {
+            blank++;
+            if (blank == 1 && res != "") { res += "\n"; }
+            continue;
+        }
+        blank = 0;
+        res += t + "\n";
+    }
+    return res.trim();
+}
+
+priv fn page_title(html: string): string {
+    let low = html.lower();
+    let a = low.index_of("<title", 0);
+    if (a < 0) { return ""; }
+    let b = html.index_of(">", a);
+    let e = low.index_of("</title>", b);
+    if (b < 0 || e < 0) { return ""; }
+    return html_text(html.substring(b + 1, e - b - 1)).trim();
+}
+
+fn fetch_url(url0: string): string {
+    let url = url0.trim();
+    let low = url.lower();
+    if (!low.starts_with("http://") && !low.starts_with("https://")) { return "error: only http:// and https:// addresses can be fetched"; }
+    let rest = url.substring(low.index_of("//", 0) + 2, -1);
+    let host = rest;
+    for (sep in ["/", "?", "#"]) {
+        let k = host.index_of(sep, 0);
+        if (k >= 0) { host = host.substring(0, k); }
+    }
+    let at = host.index_of("@", 0);
+    if (at >= 0) { host = host.substring(at + 1, -1); }
+    if (!host.starts_with("[")) {
+        let colon = host.index_of(":", 0);
+        if (colon >= 0) { host = host.substring(0, colon); }
+    }
+    if (host == "") { return "error: no host in " + url; }
+    if (local_host(host)) { return "error: addresses on this computer or its local network are not fetched"; }
+    let r = http.request("GET", url, "", ["User-Agent: Mozilla/5.0 (compatible; Strata)", "Accept: text/html,text/plain,application/json;q=0.9,*/*;q=0.5"]);
+    if (!r.ok()) { return "error: " + r.error(); }
+    let resp = r.value();
+    if (resp.status >= 400) { return f"error: the server answered HTTP {resp.status}"; }
+    let ctype = "";
+    for (h in resp.headers) {
+        if (h.lower().starts_with("content-type:")) { ctype = h.substring(13, -1).trim().lower(); }
+    }
+    let body = resp.body;
+    let text = "";
+    let title = "";
+    let head = body.substring(0, 512).trim().lower();
+    if (ctype.contains("html") || head.starts_with("<!doctype html") || head.starts_with("<html")) {
+        title = page_title(body);
+        text = html_text(body);
+    } else if (ctype == "" || ctype.starts_with("text/") || ctype.contains("json") || ctype.contains("xml") || ctype.contains("javascript")) {
+        text = body;
+    } else {
+        return f"error: {url} is {ctype} ({size_text(len(body))}), not text";
+    }
+    let out = "URL: " + url + "\n";
+    if (title != "") { out += "Title: " + title + "\n"; }
+    out += "\n";
+    let end = utf8_cut(text, 0, PAGE_CHARS);
+    out += text.substring(0, end);
+    if (end < len(text)) { out += f"\n[the page goes on: {len(text) - end} more characters not shown]"; }
+    return out;
+}
+
+// ---- run_code ----
+
+priv fn quote(p: string): string {
+    if (windows()) { return "\"" + p + "\""; }
+    return "'" + p.replace("'", "'\\''") + "'";
+}
+
+let g_python: string = "?";
+
+// A Python 3 that runs: each candidate is tried once, since on Windows "python"
+// can be the Microsoft Store's stand-in, which only opens the Store.
+priv fn python_exe(): string {
+    if (g_python != "?") { return g_python; }
+    g_python = "";
+    for (n in ["python3", "python", "py"]) {
+        let w = os.which(n);
+        if (w == "") { continue; }
+        let out: string = st_run(quote(w) + " -c \"import sys; print(sys.version_info[0])\"", "", 10000, 256);
+        if (st_run_exit() == 0 && out.trim() == "3") { g_python = w; break; }
+    }
+    return g_python;
+}
+
+fn run_code(c: *ToolCfg, lang0: string, code: string): string {
+    let lang = lang0.lower().trim();
+    if (lang == "py" || lang == "python3") { lang = "python"; }
+    if (lang == "sh" || lang == "bash" || lang == "powershell" || lang == "cmd") { lang = "shell"; }
+    if (lang != "python" && lang != "shell") { return "error: language must be python or shell"; }
+    if (code.trim() == "") { return "error: no code"; }
+    if (c.confirm) {
+        io.println(term_box(lang, code));
+        io.print(f"Run this {lang} code? [y/N] ");
+        io.flush();
+        let a = io.readln().trim().lower();
+        if (a != "y" && a != "yes") { return "the user chose not to run this code"; }
+    }
+    let ext = ".py";
+    if (lang == "shell") { if (windows()) { ext = ".ps1"; } else { ext = ".sh"; } }
+    let path = file.join(os.tempdir(), f"strata_run_{os.getpid()}_{st_next_id()}{ext}");
+    let src = code;
+    if (ext == ".ps1") { src = "\xEF\xBB\xBF" + code; }   // a BOM, so PowerShell 5 reads it as UTF-8
+    if (file.write(path, src) == 0) { return "error: cannot write " + path; }
+    let cmd = "";
+    if (lang == "python") {
+        let exe = python_exe();
+        if (exe == "") { file.remove(path); return "error: Python is not installed (python, python3 and py were not found)"; }
+        os.setenv("PYTHONIOENCODING", "utf-8");
+        cmd = quote(exe) + " " + quote(path);
+    } else if (windows()) {
+        cmd = "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File " + quote(path);
+    } else {
+        cmd = "sh " + quote(path);
+    }
+    let cwd = os.cwd();
+    if (len(c.roots) > 0) { cwd = c.roots[0]; }
+    let out: string = st_run(cmd, cwd, RUN_TIMEOUT_MS, RUN_MAX_OUT);
+    let code_n = st_run_exit();
+    file.remove(path);
+    let res = out.replace("\r\n", "\n");
+    while (res.ends_with("\n")) { res = res.substring(0, len(res) - 1); }
+    if (len(out) >= RUN_MAX_OUT) { res += f"\n[output cut at {RUN_MAX_OUT} bytes]"; }
+    if (code_n == -1) { res += f"\n[stopped after {RUN_TIMEOUT_MS / 1000} seconds]"; }
+    else if (code_n == -2) { return "error: " + res; }
+    else if (code_n != 0) { res += f"\n[exit code {code_n}]"; }
+    if (res == "") { res = "[no output]"; }
+    return res;
+}
+
+priv fn term_box(lang: string, code: string): string {
+    let s = "  ┌─ " + lang + "\n";
+    for (l in code.replace("\r", "").split("\n")) { s += "  │ " + l + "\n"; }
+    s += "  └─";
+    return s;
+}

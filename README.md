@@ -54,6 +54,8 @@ Common options:
 | `--gpu-ctx auto\|all\|N` | context kept in VRAM: `auto` keeps only the newest part there when all of it doesn't fit beside the model, `all` never splits it, `N` keeps the newest N tokens |
 | `--kv-hot`, `--kv-cold`, `--hot-window` | the RAM tiers (f16 / q8_0 / 512) |
 | `--vram-reserve MB` | VRAM left for the desktop (256) |
+| `--tools LIST` | built-in tools for `chat` and `serve`: `calc`, `time`, `files`, `web`, `code`; `default` (calc, time, files), `all`, `none` |
+| `--tools-dir DIRS` | folders the file and code tools may use (the current folder) |
 | `-v` | speed and memory after each answer |
 
 In `chat`, use `/stats` for context and memory per tier, `/history`, `/reset`, `/system TEXT`, `"""` to start and end multi-line input, and `/bye`.
@@ -70,9 +72,42 @@ strata serve
 - Replies stream in and are rendered as markdown: code blocks with a copy button, lists, tables. A reasoning model's `<think>` section folds into a collapsed "Thought process".
 - Stop a reply (Esc), regenerate the last one, or edit an earlier message and resend from there.
 - Settings: system prompt, temperature, maximum reply length.
-- Chats are saved in the browser (local storage), not on disk, and nothing leaves the computer. Each reply shows its speed and how many prompt tokens were actually computed.
+- Models can use Strata's [built-in tools](#built-in-tools). Each tool step appears above the answer as a line you can open to see what went in and what came back.
+- Chats are saved in the browser (local storage), not on disk, and nothing leaves the computer unless the web tool is on. Each reply shows its speed and how many prompt tokens were actually computed.
 
 The page is one file, [web/index.html](web/index.html), with no external scripts or fonts. It is embedded in the binary; after changing it, run `python tools/build_web.py` and rebuild. LaTeX math is shown as written, not typeset.
+
+## Built-in tools
+
+Strata can run tools itself while a model answers. The model calls one, Strata runs it and hands back the result, and the model goes on, up to 8 times per answer. The terminal chat and the browser chat use them automatically.
+
+| tool | what it does | on by default |
+|---|---|---|
+| `calculate` | exact arithmetic: `+ - * / % ^`, `n!`, sqrt, log, trig, min/max, pi, e | yes |
+| `get_time` | the local date, time, weekday and time zone | yes |
+| `list_files`, `read_file` | list a folder and read text files, read-only, inside the shared folder (long files in 6 KB parts) | yes |
+| `fetch_url` | fetch a web page over http or https and return its text | no: `--tools all` or `--tools calc,time,files,web` |
+| `run_code` | run Python or a shell script (PowerShell on Windows, sh elsewhere) and return what it prints; stopped after 30 s | no: `--tools all` or `--tools ...,code` |
+
+```
+strata chat qwen2.5-coder:7b                          # calc, time, files in the current folder
+strata chat qwen2.5-coder:7b --tools all --tools-dir D:\notes
+strata serve --tools calc,time,web                    # for the browser chat and the API
+```
+
+```
+>>> What is 48271 * 9177 - 3^7?
+  > calculate {"expression":"48271 * 9177 - 3^7"}
+    442980780
+The result is **442,980,780**.
+```
+
+What each tool may reach:
+
+- **Files.** The file tools read only inside `--tools-dir`, which is the current folder by default. Links are followed before the check, so a link can't lead outside the folder. They never write or delete anything.
+- **Web.** `fetch_url` refuses `localhost`, `127.x`, `10.x`, `192.168.x`, `172.16–31.x` and `169.254.x` addresses, so a model can't reach your router or local services. The check is on the address as written; redirects are followed.
+- **Code.** `run_code` can do anything you can, so it is off unless you turn it on. In the terminal chat it shows the code and asks before running it. In `serve`, turning it on is the permission. It runs in the shared folder and is killed after 30 seconds, along with anything it started.
+- **Mixing tools.** A model that can both fetch pages and read your files could be talked into sending a file's contents to a web address by a page it reads. That is why `web` is off by default. Turn on both only for folders and sites you trust.
 
 ## Using it from other languages: the HTTP API
 
@@ -183,6 +218,7 @@ print(client.chat.completions.create(model="qwen2.5-coder:7b", messages=msgs, to
 - **Prompt format.** Tools are described in the system prompt in Qwen 2.5's wording, with `<tool_call>` tags. Hermes-style models are trained on the same format, and others follow it when told to. `"tool_choice": "none"` leaves the tools out.
 - **Checking the call.** A call written in `<tool_call>` tags is checked as it is generated, like format json: it must be `{"name": <one of the tools>, "arguments": {...}}`. With a single tool, the arguments must also follow its `parameters` schema.
 - **Other shapes.** Some models write a bare JSON object instead, or wrap it in a code fence or a tag of their own, as Qwen 2.5 Coder does. Strata reads any JSON object that names one of the given tools as a call.
+- **Strata's own tools.** Add `"strata_tools": true` to use the [built-in tools](#built-in-tools) the server has on, or a list of names such as `["calculate", "get_time"]`. Strata runs those calls itself, and the reply arrives as if the model had known the answer. The steps are listed in a `strata_tools` field (`[{"name", "arguments", "result"}]`), and when streaming, each one arrives as it happens, in `message.strata_tool` (Ollama) or `delta.strata_tool` (OpenAI). Your own `tools` work alongside them, and calls to those still come back to you.
 
 Notes:
 
@@ -238,6 +274,7 @@ cd tests/native
 clang -O2 -w test_kernels.c -o test_kernels && ./test_kernels    # CPU kernels vs scalar reference
 clang -O2 -w test_gpu.c -o test_gpu && ./test_gpu                # every GPU op vs the CPU
 clang -O2 -w test_json.c -o test_json && ./test_json             # the JSON checker behind format json and tool calls
+cd .. && NexaC tools_test.nxa -o tools_test && ./tools_test && cd native   # the built-in tools, without a model
 clang -O2 -w bench_gpu.c -o bench_gpu && ./bench_gpu [attn|mm]   # mat-vec bandwidth / attention / int8 vs float matmul
 clang -O2 -w bench_kernels.c -o bench_kernels && ./bench_kernels [threads] [x]   # CPU matmuls; x: Q4_K vs repacked
 cd .. && NexaC gen_test.nxa -o gen_test                         # end-to-end, greedy
@@ -249,6 +286,7 @@ gen_test <model.gguf> <prompt|@file> <n> [batch] [top]           # STRATA_NGL, S
 | file | contents |
 |---|---|
 | `src/strata.nxa` | the CLI: run, chat and sessions, bench, info, list, serve |
+| `src/tools.nxa` | the built-in tools: calculator, clock, files, web, code |
 | `src/api.nxa` | HTTP helpers for `serve`: replies, chunked streaming, origin checks |
 | `web/index.html` | the browser chat that `serve` returns at `/` (embedded via `tools/build_web.py` into `src/native/web_ui.inc`) |
 | `src/model.nxa` | the transformer forward pass, CPU and GPU, GPU planning and offload |

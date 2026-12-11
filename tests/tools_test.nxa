@@ -1,0 +1,86 @@
+// Checks the built-in tools without a model: strata's calculate, files, clock,
+// web and code tools. Build: NexaC tests/tools_test.nxa -o tests/tools_test.exe
+#include <std/io>
+#include <std/file>
+#include <std/os>
+#include <std/json>
+#include "../src/tools.nxa"
+
+let fails = 0;
+
+fn check(what: string, got: string, want: string) {
+    if (got != want) { io.println("FAIL " + what + ": got [" + got + "] want [" + want + "]"); fails++; }
+}
+fn has(what: string, got: string, part: string) {
+    if (!got.contains(part)) { io.println("FAIL " + what + ": [" + got.substring(0, 300) + "] lacks [" + part + "]"); fails++; }
+}
+
+fn main(args: []string): int {
+    check("add", tools.calculate("1 + 2 * 3"), "7");
+    check("parens", tools.calculate("(1 + 2) * 3"), "9");
+    check("power right", tools.calculate("2 ^ 3 ^ 2"), "512");
+    check("neg power", tools.calculate("-2^2"), "-4");
+    check("starstar", tools.calculate("2**10"), "1024");
+    check("float", tools.calculate("0.1 + 0.2"), "0.3");
+    check("sqrt", tools.calculate("sqrt(2)"), "1.4142135623731");
+    check("pi", tools.calculate("round(pi, 4)"), "3.1416");
+    check("fact", tools.calculate("10!"), "3628800");
+    check("mod", tools.calculate("17 % 5"), "2");
+    check("exp", tools.calculate("1.5e3 / 3"), "500");
+    check("log base", tools.calculate("log(8, 2)"), "3");
+    check("min", tools.calculate("max(3, 9, 4) - min(2, 7)"), "7");
+    check("unicode ops", tools.calculate("6 × 7 − 2"), "40");
+    check("big", tools.calculate("123456789 * 987654321"), "1.21932631112635e+17 (approximate: past 15 significant digits)");
+    check("2^53-1", tools.calculate("2^53 - 1"), "9007199254740991");
+    check("2^60", tools.calculate("2^60"), "1.15292150460685e+18 (approximate: past 15 significant digits)");
+    check("js style", tools.calculate("48271 * 9177 - Math.pow(3, 7)"), "442980780");
+    has("div0", tools.calculate("1/0"), "error");
+    has("bad", tools.calculate("2 +"), "error");
+    has("unknown", tools.calculate("foo(2)"), "error");
+    has("junk", tools.calculate("2 2"), "error");
+    has("nan", tools.calculate("sqrt(-1)"), "error");
+
+    has("time", tools.now_text(), "UTC");
+    io.println("time: " + tools.now_text());
+
+    let cr = tools.parse("all", "src");
+    if (!cr.ok()) { io.println("FAIL parse: " + cr.error()); return 1; }
+    let c = cr.value();
+    has("summary", tools.summary(&c), "run_code");
+    if (tools.defs(&c).len() != 6) { io.println("FAIL defs count"); fails++; }
+    has("list", tools.list_files(&c, "."), "tools.nxa");
+    has("list sub", tools.list_files(&c, "native"), "strata_native.c");
+    has("read", tools.read_file(&c, "chat.nxa", 0), "Chat prompt formats");
+    has("read more", tools.read_file(&c, "strata.nxa", 0), "call read_file with offset 6000");
+    has("read offset", tools.read_file(&c, "strata.nxa", 6000), "from byte 6000");
+    let win = os.path_sep() == "\\";
+    has("escape", tools.read_file(&c, "../nexapkg.json", 0), "outside the shared folder");
+    if (win) { has("escape abs", tools.read_file(&c, "C:/Windows/win.ini", 0), "outside the shared folder"); }
+    else { has("escape abs", tools.read_file(&c, "/etc/hostname", 0), "outside the shared folder"); }
+    has("missing", tools.read_file(&c, "nope.txt", 0), "no such file");
+    has("binary", tools.read_file(&c, "native/vk_shaders.inc", 0), "");
+    has("not dir", tools.list_files(&c, "chat.nxa"), "is a file");
+    if (!tools.parse("calc,bogus", "").ok() == false) { io.println("FAIL bogus tool accepted"); fails++; }
+    let none: ToolCfg = tools.parse("none", "").value();
+    if (tools.any(&none)) { io.println("FAIL none"); fails++; }
+    let dc: ToolCfg = tools.parse("default", "").value();
+    check("default", tools.summary(&dc).substring(0, 42), "calculate, get_time, list_files, read_file");
+
+    has("local blocked", tools.fetch_url("http://127.0.0.1:11434/api/tags"), "not fetched");
+    has("lan blocked", tools.fetch_url("http://192.168.1.1/"), "not fetched");
+    has("scheme", tools.fetch_url("file:///C:/Windows/win.ini"), "only http");
+    let page = tools.fetch_url("https://example.com/");
+    has("fetch", page, "Example Domain");
+    io.println("fetch: " + page.replace("\n", " | ").substring(0, 200));
+    check("html", tools.html_text("<html><head><title>t</title><script>x=1</script></head><body><h1>Hi &amp; bye</h1><p>a<br>b &#233; &#x263A;</p><ul><li>one</li><li>two</li></ul></body></html>"), "Hi & bye\n\na\nb \xC3\xA9 \xE2\x98\xBA\n\n- one\n- two");
+
+    has("py", tools.run_code(&c, "python", "print(6*7)\nimport os; print(os.getcwd())"), "42");
+    has("py cwd", tools.run_code(&c, "python", "import os; print(os.getcwd())"), "src");
+    has("py err", tools.run_code(&c, "python", "raise SystemExit(3)"), "exit code 3");
+    has("py unicode", tools.run_code(&c, "python", "print('caf\xC3\xA9 \xE2\x9C\x93')"), "caf\xC3\xA9");
+    if (win) { check("shell", tools.run_code(&c, "shell", "Write-Output (2+3)"), "5"); }
+    else { check("shell", tools.run_code(&c, "shell", "echo $((2+3))"), "5"); }
+    has("bad lang", tools.run_code(&c, "ruby", "puts 1"), "error");
+    if (fails == 0) { io.println("all tool checks passed"); } else { io.println(f"{fails} FAILED"); }
+    return fails;
+}

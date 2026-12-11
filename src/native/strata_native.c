@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <string.h>
 #include <stdio.h>
+#include <time.h>
 #include <math.h>
 #include <stdatomic.h>
 
@@ -28,6 +29,8 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <sched.h>
+#include <signal.h>
+#include <sys/wait.h>
 #endif
 
 #define ST_INLINE static inline __attribute__((always_inline))
@@ -2397,6 +2400,172 @@ int st_json_mask(int64_t h, float* logits, int n_vocab) {
     int left = 0;
     for (int i = 0; i < n_vocab; i++) left += logits[i] > -1e29f;
     return left;
+}
+
+/* ---- built-in tools: helpers ------------------------------------------------ */
+static char* g_run_out;
+static int g_run_exit;
+
+/* Runs a command line (Windows: CreateProcess; elsewhere: sh -c) in cwd, with
+ * stdin empty and stdout+stderr captured up to max_out bytes. Past timeout_ms
+ * the command and everything it started are killed. The exit code is
+ * st_run_exit(): -1 timed out, -2 could not start. */
+const char* st_run(const char* cmd, const char* cwd, int timeout_ms, int max_out) {
+    free(g_run_out);
+    if (max_out < 256) max_out = 256;
+    g_run_out = (char*)malloc((size_t)max_out + 1);
+    size_t n = 0;
+    g_run_exit = -2;
+    double t0 = st_now_ms();
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE rd, wr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) { strcpy(g_run_out, "could not create a pipe"); return g_run_out; }
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+    STARTUPINFOA si; memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = nul; si.hStdOutput = wr; si.hStdError = wr;
+    PROCESS_INFORMATION pi;
+    /* a job, so a timeout kills whatever the command started too */
+    HANDLE job = CreateJobObjectA(NULL, NULL);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li; memset(&li, 0, sizeof li);
+    li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li);
+    char* cl = _strdup(cmd);
+    BOOL started = CreateProcessA(NULL, cl, NULL, NULL, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL,
+                                  cwd && *cwd ? cwd : NULL, &si, &pi);
+    free(cl);
+    CloseHandle(wr);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (!started) {
+        snprintf(g_run_out, (size_t)max_out, "could not start it (error %lu)", GetLastError());
+        CloseHandle(rd); CloseHandle(job);
+        return g_run_out;
+    }
+    AssignProcessToJobObject(job, pi.hProcess);
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+    int exited = 0;
+    for (;;) {
+        DWORD avail = 0;
+        if (PeekNamedPipe(rd, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+            char tmp[4096];
+            DWORD got = 0;
+            if (ReadFile(rd, tmp, avail > sizeof tmp ? (DWORD)sizeof tmp : avail, &got, NULL) && got > 0) {
+                size_t take = got;
+                if (n + take > (size_t)max_out) take = (size_t)max_out - n;
+                memcpy(g_run_out + n, tmp, take);
+                n += take;
+            }
+            continue;
+        }
+        if (exited) break;   /* exited and drained */
+        if (WaitForSingleObject(pi.hProcess, 20) == WAIT_OBJECT_0) { exited = 1; continue; }
+        if (st_now_ms() - t0 > timeout_ms) { TerminateJobObject(job, 1); g_run_exit = -1; break; }
+    }
+    if (g_run_exit != -1) {
+        DWORD code = 0;
+        GetExitCodeProcess(pi.hProcess, &code);
+        g_run_exit = (int)code;
+    }
+    CloseHandle(pi.hProcess);
+    CloseHandle(rd);
+    CloseHandle(job);
+#else
+    int fds[2];
+    if (pipe(fds) != 0) { strcpy(g_run_out, "could not create a pipe"); return g_run_out; }
+    pid_t pid = fork();
+    if (pid < 0) { close(fds[0]); close(fds[1]); strcpy(g_run_out, "could not start it (fork failed)"); return g_run_out; }
+    if (pid == 0) {
+        setpgid(0, 0);
+        int nul = open("/dev/null", O_RDONLY);
+        if (nul >= 0) dup2(nul, 0);
+        dup2(fds[1], 1); dup2(fds[1], 2);
+        close(fds[0]); close(fds[1]);
+        if (cwd && *cwd && chdir(cwd) != 0) _exit(126);
+        execl("/bin/sh", "sh", "-c", cmd, (char*)NULL);
+        _exit(127);
+    }
+    close(fds[1]);
+    fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK);
+    int status = 0, exited = 0;
+    for (;;) {
+        char tmp[4096];
+        ssize_t got = read(fds[0], tmp, sizeof tmp);
+        if (got > 0) {
+            size_t take = (size_t)got;
+            if (n + take > (size_t)max_out) take = (size_t)max_out - n;
+            memcpy(g_run_out + n, tmp, take);
+            n += take;
+            continue;
+        }
+        if (exited) break;
+        if (waitpid(pid, &status, WNOHANG) == pid) { exited = 1; continue; }
+        if (st_now_ms() - t0 > timeout_ms) {
+            kill(-pid, SIGKILL);
+            waitpid(pid, &status, 0);
+            g_run_exit = -1;
+            break;
+        }
+        struct timespec ts = { 0, 20 * 1000000 };
+        nanosleep(&ts, NULL);
+    }
+    close(fds[0]);
+    if (g_run_exit != -1) g_run_exit = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+#endif
+    g_run_out[n] = 0;
+    return g_run_out;
+}
+int st_run_exit(void) { return g_run_exit; }
+
+/* The canonical absolute path of an existing file or folder (links resolved),
+ * or "" if there is none. */
+const char* st_realpath(const char* path) {
+    static char out[4096];
+    out[0] = 0;
+#ifdef _WIN32
+    HANDLE h = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    DWORD k = GetFinalPathNameByHandleA(h, out, sizeof out, FILE_NAME_NORMALIZED);
+    CloseHandle(h);
+    if (k == 0 || k >= sizeof out) { out[0] = 0; return out; }
+    /* \\?\C:\x -> C:\x ; \\?\UNC\server\share -> \\server\share */
+    if (strncmp(out, "\\\\?\\UNC\\", 8) == 0) { memmove(out + 2, out + 8, strlen(out + 8) + 1); }
+    else if (strncmp(out, "\\\\?\\", 4) == 0) { memmove(out, out + 4, strlen(out + 4) + 1); }
+#else
+    char* r = realpath(path, NULL);
+    if (!r) return out;
+    snprintf(out, sizeof out, "%s", r);
+    free(r);
+#endif
+    return out;
+}
+
+/* A number as a calculator shows it: whole numbers below 2^53 in full (they are
+ * exact), anything else to 15 significant digits. */
+const char* st_fmt_num(double x) {
+    static char out[64];
+    if (x == 0) x = 0;   /* no "-0" */
+    if (x == floor(x) && fabs(x) < 9007199254740992.0) snprintf(out, sizeof out, "%.0f", x);   /* exact */
+    else snprintf(out, sizeof out, "%.15g", x);
+    return out;
+}
+
+/* Local time minus UTC, in minutes. */
+int st_utc_offset_min(void) {
+    time_t now = time(NULL);
+    struct tm lt, gt;
+#ifdef _WIN32
+    localtime_s(&lt, &now); gmtime_s(&gt, &now);
+#else
+    localtime_r(&now, &lt); gmtime_r(&now, &gt);
+#endif
+    int d = (lt.tm_yday - gt.tm_yday);
+    if (d > 1) d = -1; else if (d < -1) d = 1;   /* across a year boundary */
+    return d * 1440 + (lt.tm_hour - gt.tm_hour) * 60 + (lt.tm_min - gt.tm_min);
 }
 
 /* ---- the web chat page that `strata serve` returns at / ---- */

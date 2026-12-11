@@ -105,6 +105,9 @@ header { display: flex; align-items: center; gap: 10px; padding: 10px 16px; bord
 details.think { margin: 0 0 12px; border-left: 3px solid var(--line); padding: 2px 0 2px 12px; color: var(--fg2); }
 details.think summary { cursor: pointer; font-size: 13px; color: var(--fg3); user-select: none; }
 details.think .md { margin-top: 8px; font-size: 14px; }
+details.step { margin: 0 0 8px; border-left: 3px solid var(--accent); padding: 2px 0 2px 12px; color: var(--fg2); }
+details.step summary { cursor: pointer; font-size: 13px; color: var(--fg3); user-select: none; overflow-wrap: anywhere; }
+details.step pre { margin: 8px 0 4px; font-size: 12.5px; max-height: 320px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .note { font-size: 13px; color: var(--fg3); margin-top: 8px; }
 .err { background: var(--err-bg); color: var(--err); padding: 8px 12px; border-radius: 8px; font-size: 14px; margin-top: 8px; white-space: pre-wrap; }
 .typing { display: inline-flex; gap: 4px; padding: 6px 0; align-items: center; }
@@ -478,9 +481,21 @@ function messageEl(chat, m, idx) {
   return el;
 }
 
+// One built-in tool call: what it did, in a line, and its result when opened.
+const STEP = { calculate: "Calculated", get_time: "Checked the time", list_files: "Listed", read_file: "Read",
+  fetch_url: "Fetched", run_code: "Ran" };
+function stepHtml(s) {
+  const a = s.arguments || {};
+  const what = a.expression || a.path || a.url || (a.language ? a.language + " code" : "") || "";
+  const label = (STEP[s.name] || s.name) + (what ? " " + what : "") + (s.name === "list_files" && !a.path ? " the folder" : "");
+  const code = s.name === "run_code" && a.code ? esc(a.code) + "\n\n→ " : "";
+  return '<details class="step"><summary>' + esc(label) + "</summary><pre>" + code + esc(s.result || "") + "</pre></details>";
+}
+
 function assistantHtml(m) {
   const { think, answer, thinking } = splitThink(m.content || "");
   let h = "";
+  if (m.steps) h += m.steps.map(stepHtml).join("");
   if (think) {
     const live = m.pending && thinking;
     h += '<details class="think"' + (live ? " open" : "") + "><summary>" + (live ? "Thinking…" : "Thought process") +
@@ -651,7 +666,7 @@ async function reply(chat) {
     const r = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model: chat.model, messages: history(chat), stream: true, options: opts }),
+      body: JSON.stringify({ model: chat.model, messages: history(chat), stream: true, options: opts, strata_tools: true }),
       signal: ctrl.signal,
     });
     if (!r.ok) {
@@ -674,6 +689,7 @@ async function reply(chat) {
         const j = JSON.parse(line);
         if (j.error) throw new Error(j.error);
         if (j.message && j.message.content) { msg.content += j.message.content; msg.slow = false; }
+        if (j.message && j.message.strata_tool) { (msg.steps = msg.steps || []).push(j.message.strata_tool); msg.slow = false; }
         if (j.done) msg.stats = fmtStats(j) + (j.done_reason === "length" ? " · stopped at the length limit" : "");
         scheduleLive();
       }
