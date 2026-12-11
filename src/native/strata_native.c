@@ -1367,6 +1367,75 @@ AVX2 static void f32_to_f16_avx2(uint8_t* dst, const float* src, int n) {
     for (; i < n; i++) { uint16_t h = f32_to_fp16(src[i]); memcpy(dst + 2 * i, &h, 2); }
 }
 
+/* ---- activation quantization, AVX2 ----
+ * The same results as quantize_q8a / quantize_q8k: v * (1/d), rounded to nearest
+ * with ties to even (cvtps_epi32 under the default rounding mode, as lrintf).
+ * Calling lrintf per value was slow in the binaries NexaC builds, and slower for
+ * real activations than for test data: about 70 ms of every generated token. */
+AVX2_INLINE float hmax_abs8(const float* v, int n8) {
+    const __m256 sign = _mm256_set1_ps(-0.0f);
+    __m256 mx = _mm256_setzero_ps();
+    for (int j = 0; j < n8; j++) mx = _mm256_max_ps(mx, _mm256_andnot_ps(sign, _mm256_loadu_ps(v + 8 * j)));
+    __m128 m = _mm_max_ps(_mm256_castps256_ps128(mx), _mm256_extractf128_ps(mx, 1));
+    m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+    return _mm_cvtss_f32(m);
+}
+
+/* 32 floats times id, rounded, as 32 int8 in order */
+AVX2_INLINE __m256i quant32(const float* v, __m256 id) {
+    __m256i a = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(v), id));
+    __m256i b = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(v + 8), id));
+    __m256i c = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(v + 16), id));
+    __m256i d = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(v + 24), id));
+    /* packs work within 128-bit lanes: put the 32 bytes back in order */
+    __m256i ab = _mm256_packs_epi32(a, b), cd = _mm256_packs_epi32(c, d);
+    __m256i q = _mm256_packs_epi16(ab, cd);
+    return _mm256_permutevar8x32_epi32(q, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+}
+
+/* sums of int8: the 16-byte halves of q (lo, hi) */
+AVX2_INLINE void sums16x2(__m256i q, int* lo, int* hi) {
+    __m256i s = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set1_epi8(1), q), _mm256_set1_epi16(1));
+    s = _mm256_hadd_epi32(s, s);
+    s = _mm256_hadd_epi32(s, s);
+    *lo = _mm256_extract_epi32(s, 0);
+    *hi = _mm256_extract_epi32(s, 4);
+}
+
+AVX2 static void quantize_q8a_avx2(const float* x, q8a_t* y, int64_t n) {
+    for (int64_t i = 0; i < n / 32; i++) {
+        const float* v = x + i * 32;
+        float amax = hmax_abs8(v, 4);
+        float d = amax / 127.f, id = d ? 1.f / d : 0.f;
+        __m256i q = quant32(v, _mm256_set1_ps(id));
+        _mm256_storeu_si256((__m256i*)y[i].qs, q);
+        int lo, hi;
+        sums16x2(q, &lo, &hi);
+        y[i].d = d;
+        y[i].s = d * (lo + hi);
+    }
+}
+
+AVX2 static void quantize_q8k_avx2(const float* x, q8k_t* y, int64_t n) {
+    for (int64_t i = 0; i < n / QK_K; i++) {
+        const float* v = x + i * QK_K;
+        float amax = hmax_abs8(v, QK_K / 8);
+        float d = amax / 127.f, id = d ? 1.f / d : 0.f;
+        const __m256 vid = _mm256_set1_ps(id);
+        for (int g = 0; g < QK_K / 32; g++) {
+            __m256i q = quant32(v + 32 * g, vid);
+            _mm256_storeu_si256((__m256i*)(y[i].qs + 32 * g), q);
+            int lo, hi;
+            sums16x2(q, &lo, &hi);
+            y[i].bsums[2 * g] = (int16_t)lo;
+            y[i].bsums[2 * g + 1] = (int16_t)hi;
+            y[i].bsum32[g] = (int16_t)(lo + hi);
+        }
+        y[i].d = d;
+    }
+}
+
 #endif /* ST_X86 */
 
 /* Which activation format a weight type wants, given the CPU. */
@@ -1531,6 +1600,13 @@ static void qz_task(void* c_, int64_t i0, int64_t i1, int tid) {
     (void)tid;
     const qz_ctx* c = (const qz_ctx*)c_;
     for (int64_t t = i0; t < i1; t++) {
+#if ST_X86
+        if (st_cpu_avx2()) {
+            if (c->fmt == ACT_Q8A) quantize_q8a_avx2(c->x + t * c->cols, (q8a_t*)(c->xq + t * c->stride), c->cols);
+            else quantize_q8k_avx2(c->x + t * c->cols, (q8k_t*)(c->xq + t * c->stride), c->cols);
+            continue;
+        }
+#endif
         if (c->fmt == ACT_Q8A) quantize_q8a(c->x + t * c->cols, (q8a_t*)(c->xq + t * c->stride), c->cols);
         else quantize_q8k(c->x + t * c->cols, (q8k_t*)(c->xq + t * c->stride), c->cols);
     }
@@ -1555,7 +1631,9 @@ void st_matmul_rows(const uint8_t* w, int type, int64_t r0, int64_t r1, int64_t 
             g_xq = st_alloc_u8(g_xq_cap);
         }
         qz_ctx q = { x, g_xq, c.fmt, cols, c.xq_stride };
+        double tq = prof_on() ? st_now_ms() : 0;
         st_parallel(qz_task, &q, n_tok, 1);
+        if (g_prof_on > 0) { g_prof[PROF_QUANT] += st_now_ms() - tq; g_prof_calls[PROF_QUANT]++; }
         c.xq = g_xq;
     }
     int64_t rows = r1 - r0;
