@@ -1548,6 +1548,8 @@ fn drop_echoes(text: string): string {
         at = out.index_of(open, at);
     }
     if (len(out) == len(text)) { return text; }
+    // nothing but echoes: they are the answer it meant, so their text is kept
+    if (out.trim() == "") { return rtrim(text.replace("<tool_response>", "").replace("</tool_response>", "").trim()); }
     return rtrim(out);
 }
 
@@ -1906,7 +1908,13 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
             tm.set("role", json.string("tool"));
             tm.set("content", json.string(res));
             msgs.push(tm);
-            if (!ran) { continue; }   // only calls that ran are shown and listed
+            if (!ran) {   // only calls that ran are shown and listed
+                let why = "repeated";
+                if (res == tools.NO_MORE) { why = "over the limit"; }
+                if (res == tools.NO_ROOM) { why = "context nearly full"; }
+                io.eprintln(term.dim(f"  tool {tn} not run: {why}"));
+                continue;
+            }
             let u = json.object();
             u.set("name", json.string(tn));
             u.set("arguments", f.get("arguments"));
@@ -1922,6 +1930,11 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
         if (limit) { last = true; }
     }
     let total_ms: float = st_now_ms() - t0;
+    if (used.len() > 0 && oc.error == "" && rp_content.trim() == "" && rp_calls.len() == 0) {
+        let raw = oc.text.replace("\n", "\\n");
+        if (len(raw) > 300) { raw = raw.substring(0, 300) + "..."; }
+        io.eprintln(term.color("  empty answer after tools; the model wrote: " + raw, "yellow"));
+    }
     if (oc.error.starts_with("the GPU failed")) {
         io.eprintln(term.color(oc.error + "; the model is reloaded on the next request", "yellow"));
         unload(srv);

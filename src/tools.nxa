@@ -164,6 +164,7 @@ fn hint(names: []string): string {
     if (names.contains("read_file")) { s += " list_files and read_file read the user's shared folder."; }
     if (names.contains("read_part")) { s += " A long page or file is stored in parts: find what you need with search_page and read it with read_part, rather than fetching or reading it again."; }
     if (names.contains("run_code")) { s += " run_code runs code you write and gives you its output."; }
+    s += " Call a tool only when the user's request needs it: to say what tools you have, just list them, without calling any. After a tool's result, answer the user in your own words; do not repeat the result in tags.";
     return s;
 }
 
