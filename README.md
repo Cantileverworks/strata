@@ -144,7 +144,21 @@ Requests accept the usual options: `temperature`, `top_k`, `top_p`, `min_p`, `re
 
 Ask for `"format": "json"` (Ollama) or `"response_format": {"type": "json_object"}` (OpenAI) and the reply is always one valid JSON object. While it is written, every token that would break the JSON is ruled out before sampling, so the model can't add prose, a code fence, or a missing brace. Blank lines and runaway indentation are ruled out too. The check costs a few percent of generation speed (47 vs 48–50 tokens/s for the 7B).
 
-A JSON schema can be given instead: Ollama's `"format": {...schema...}` or OpenAI's `{"type": "json_schema", "json_schema": {"schema": {...}}}`. The reply is still guaranteed to be valid JSON. The schema itself goes into the system prompt as an instruction: the model is asked to follow it, but the keys and types aren't enforced.
+A JSON schema can be given instead: Ollama's `"format": {...schema...}` or OpenAI's `{"type": "json_schema", "json_schema": {"schema": {...}}}`. The reply then matches the schema, because the same token check follows it:
+
+| Enforced | Not enforced |
+|---|---|
+| `type`, including lists like `["string", "null"]` | string `pattern`, `format`, `minLength` / `maxLength` |
+| `properties`: only these keys, each at most once, in any order | `minimum` / `maximum` |
+| `required` keys are all present before the object closes | unions of two objects |
+| `enum`, `const` | |
+| `items`, `minItems` / `maxItems` | |
+| `anyOf` / `oneOf` of one type and `null` (how optional fields are written) | |
+| local `$ref` (`$defs`, `definitions`), recursive schemas included | |
+
+Extra keys are refused unless `additionalProperties` allows them. Pydantic's `Model.model_json_schema()` output works as is.
+
+The model is also shown the schema in the system prompt, since it writes better values when it knows what the keys mean. Even if the model is told to write something else, the reply still matches the schema.
 
 ```python
 r = client.chat.completions.create(model="qwen2.5-coder:7b", response_format={"type": "json_object"},
@@ -167,7 +181,7 @@ print(client.chat.completions.create(model="qwen2.5-coder:7b", messages=msgs, to
 ```
 
 - **Prompt format.** Tools are described in the system prompt in Qwen 2.5's wording, with `<tool_call>` tags. Hermes-style models are trained on the same format, and others follow it when told to. `"tool_choice": "none"` leaves the tools out.
-- **Checking the call.** A call written in `<tool_call>` tags is JSON-checked as it is generated, like format json.
+- **Checking the call.** A call written in `<tool_call>` tags is checked as it is generated, like format json: it must be `{"name": <one of the tools>, "arguments": {...}}`. With a single tool, the arguments must also follow its `parameters` schema.
 - **Other shapes.** Some models write a bare JSON object instead, or wrap it in a code fence or a tag of their own, as Qwen 2.5 Coder does. Strata reads any JSON object that names one of the given tools as a call.
 
 Notes:
@@ -175,7 +189,7 @@ Notes:
 - The server listens on 127.0.0.1 only, so other machines can't reach it.
 - Browser pages from other sites are refused unless allowed with `--origins https://example.com,...`. Local pages and non-browser clients are always allowed.
 - It runs one model and one request at a time; other requests wait their turn.
-- Not supported yet: embeddings, images, and enforcing a JSON schema's keys and types (schemas are passed to the model as instructions). Pulling and deleting models stays with Ollama. The context length comes from `-c`, not from a request's `num_ctx`.
+- Not supported yet: embeddings and images. Pulling and deleting models stays with Ollama. The context length comes from `-c`, not from a request's `num_ctx`.
 
 ## Performance
 

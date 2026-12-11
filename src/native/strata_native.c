@@ -2,6 +2,7 @@
 #include "strata_native.h"
 
 #include <stdlib.h>
+#include <stddef.h>
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
@@ -2005,115 +2006,255 @@ int st_env_int(const char* name, int fallback) {
 
 /* ---- JSON-constrained sampling ----------------------------------------------
  * A byte-level JSON checker. Before each sampled token, every vocabulary token
- * whose bytes would make the text so far invalid JSON gets a -1e30 logit, so the
- * model can only write valid JSON. The value must be an object, with nothing
- * before it; whitespace runs outside strings hold one line break at most and
- * indentation that fits the depth, so a model cannot pad with blank space. */
+ * whose bytes would make the text so far invalid gets a -1e30 logit, so the
+ * model can only write valid JSON. Whitespace runs outside strings hold one line
+ * break at most and indentation that fits the depth, so a model cannot pad with
+ * blank space.
+ *
+ * A schema, given as nodes (st_json_node_*), narrows that further: each value's
+ * types, an object's keys (each at most once, the required ones before it
+ * closes, no others), enum / const values, array items and their count. Node -1
+ * is "any value"; an object node without keys takes any keys. */
 enum { JS_VALUE, JS_ARR_FIRST, JS_OBJ_FIRST, JS_OBJ_KEY, JS_COLON, JS_AFTER,
-       JS_STR, JS_STR_ESC, JS_STR_U, JS_NUM, JS_LIT, JS_DONE };
+       JS_STR, JS_STR_ESC, JS_STR_U, JS_NUM, JS_LIT, JS_SET, JS_DONE };
 #define JS_DEPTH 64
 #define JS_MAX_WS 48
+#define JT_OBJ 1
+#define JT_ARR 2
+#define JT_STR 4
+#define JT_NUM 8
+#define JT_INT 16
+#define JT_BOOL 32
+#define JT_NULL 64
+#define JT_ANY 127
+
 typedef struct {
-    uint8_t mode, key, depth, num, lit, lit_i, u_n, ws, nl, lead;
-    uint8_t stack[JS_DEPTH];   /* 'o' object, 'a' array */
+    int types, items, min_items, max_items;
+    int n_lits, *lits;                  /* enum / const: whole JSON values (pool entries) */
+    int n_keys, *keys, *key_child;      /* object keys, JSON-encoded with their quotes */
+    uint64_t required;
+} js_node;
+
+typedef struct {
+    int32_t node, count, prop;   /* schema node; array: values begun; object: the key just read */
+    char kind;                   /* 'o' object, 'a' array */
+    uint64_t seen;               /* object: keys written */
+} js_frame;
+
+typedef struct {
+    uint8_t mode, key, depth, num, num_int, lit, lit_i, u_n, ws, nl, lead, set_key;
+    int32_t cur, set_node, pos;  /* the node the next value must match; enum / key matching */
+    uint64_t mask;               /* the enum values or keys still possible */
+    js_frame fr[JS_DEPTH];       /* last, so a trial copy can take only the top frames */
 } js_state;
+
 typedef struct {
     js_state st;
     int n_vocab;
     char** tok;     /* bytes of each token; NULL: never allowed */
     int* tok_n;
+    js_node* nodes; int n_nodes, cap_nodes;
+    char* pool; int pool_n, pool_cap;
+    int *str_off, *str_len; int n_str, cap_str;
 } js_ctx;
 static const char* js_lits[3] = { "true", "false", "null" };
+
+static int js_is_ws(int c) { return c == ' ' || c == '\n' || c == '\t' || c == '\r'; }
+static int js_hex(int c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+static const js_node* js_n(const js_ctx* c, int id) { return id >= 0 && id < c->n_nodes ? &c->nodes[id] : NULL; }
 
 static int js_close(js_state* s) {
     s->depth--;
     s->mode = s->depth == 0 ? JS_DONE : JS_AFTER;
     return 1;
 }
-static int js_is_ws(int c) { return c == ' ' || c == '\n' || c == '\t' || c == '\r'; }
-static int js_hex(int c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
 
-static int js_value_start(js_state* s, int c) {
-    if (s->depth == 0 && c != '{') return 0;   /* the value is an object */
-    if (c == '{' || c == '[') {
-        if (s->depth >= JS_DEPTH) return 0;
-        s->stack[s->depth++] = c == '{' ? 'o' : 'a';
-        s->mode = c == '{' ? JS_OBJ_FIRST : JS_ARR_FIRST;
+/* enum values or keys being matched: candidate i of the current set */
+static int js_cand(const js_ctx* c, const js_state* s, int i) {
+    const js_node* n = &c->nodes[s->set_node];
+    return s->set_key ? n->keys[i] : n->lits[i];
+}
+
+/* After a byte of an enum value or key: finishes it once one is complete
+ * (a number waits for the byte after it, since "1" may go on to "12"). */
+static int js_set_check(const js_ctx* c, js_state* s) {
+    for (int i = 0; i < 64; i++) {
+        if (!(s->mask >> i & 1)) continue;
+        int e = js_cand(c, s, i);
+        if (c->str_len[e] != s->pos) continue;
+        char f = c->pool[c->str_off[e]];
+        if (!s->set_key && (f == '-' || (f >= '0' && f <= '9'))) return 1;
+        if (s->set_key) {
+            js_frame* fr = &s->fr[s->depth - 1];
+            fr->seen |= 1ull << i;
+            fr->prop = i;
+            s->mode = JS_COLON;
+        } else {
+            s->mode = JS_AFTER;
+        }
         return 1;
     }
-    if (c == '"') { s->mode = JS_STR; s->key = 0; return 1; }
-    if (c == '-') { s->mode = JS_NUM; s->num = 1; return 1; }
-    if (c == '0') { s->mode = JS_NUM; s->num = 2; return 1; }
-    if (c >= '1' && c <= '9') { s->mode = JS_NUM; s->num = 3; return 1; }
+    return 1;
+}
+
+static int js_push(js_state* s, int node, char kind) {
+    if (s->depth >= JS_DEPTH) return 0;
+    js_frame* f = &s->fr[s->depth++];
+    f->node = node; f->kind = kind; f->count = 0; f->prop = -1; f->seen = 0;
+    return 1;
+}
+
+static int js_value_start(const js_ctx* c, js_state* s, int node, int ch) {
+    const js_node* n = js_n(c, node);
+    if (n && n->n_lits > 0 && s->depth > 0) {
+        uint64_t m = 0;
+        for (int i = 0; i < n->n_lits; i++) {
+            int e = n->lits[i];
+            if (c->str_len[e] > 0 && (unsigned char)c->pool[c->str_off[e]] == ch) m |= 1ull << i;
+        }
+        if (!m) return 0;
+        s->mode = JS_SET; s->set_node = node; s->set_key = 0; s->mask = m; s->pos = 1;
+        return js_set_check(c, s);
+    }
+    int t = n ? n->types : JT_ANY;
+    if (s->depth == 0) {   /* the reply is an object (or a schema's array) */
+        int r = t & (n ? (JT_OBJ | JT_ARR) : JT_OBJ);
+        t = r ? r : JT_OBJ;
+    }
+    if (ch == '{' && (t & JT_OBJ)) { if (!js_push(s, node, 'o')) return 0; s->mode = JS_OBJ_FIRST; return 1; }
+    if (ch == '[' && (t & JT_ARR)) { if (!js_push(s, node, 'a')) return 0; s->mode = JS_ARR_FIRST; return 1; }
+    if (ch == '"' && (t & JT_STR)) { s->mode = JS_STR; s->key = 0; return 1; }
+    if (t & (JT_NUM | JT_INT)) {
+        s->num_int = !(t & JT_NUM);
+        if (ch == '-') { s->mode = JS_NUM; s->num = 1; return 1; }
+        if (ch == '0') { s->mode = JS_NUM; s->num = 2; return 1; }
+        if (ch >= '1' && ch <= '9') { s->mode = JS_NUM; s->num = 3; return 1; }
+    }
     for (int i = 0; i < 3; i++) {
-        if (c == js_lits[i][0]) { s->mode = JS_LIT; s->lit = (uint8_t)i; s->lit_i = 1; return 1; }
+        if (ch != js_lits[i][0]) continue;
+        if (!(t & (i == 2 ? JT_NULL : JT_BOOL))) return 0;
+        s->mode = JS_LIT; s->lit = (uint8_t)i; s->lit_i = 1;
+        return 1;
     }
     return 0;
 }
 
+/* a key starts (its opening quote) */
+static int js_key_start(const js_ctx* c, js_state* s) {
+    js_frame* f = &s->fr[s->depth - 1];
+    const js_node* n = js_n(c, f->node);
+    if (!n || n->n_keys == 0) { s->mode = JS_STR; s->key = 1; f->prop = -1; return 1; }
+    uint64_t all = n->n_keys >= 64 ? ~0ull : (1ull << n->n_keys) - 1;
+    uint64_t m = all & ~f->seen;
+    if (!m) return 0;
+    s->mode = JS_SET; s->set_node = f->node; s->set_key = 1; s->mask = m; s->pos = 1;
+    return 1;
+}
+
 /* One byte; 0 if it makes the text invalid. */
-static int js_step(js_state* s, int c) {
+static int js_step(const js_ctx* c, js_state* s, int ch) {
     if (s->mode < JS_STR) {
-        if (js_is_ws(c)) {
-            /* the object starts at once; then one line break per run (no blank
-               lines) and indentation that fits the nesting */
+        if (js_is_ws(ch)) {
             if (s->depth == 0 && !s->lead) return 0;
-            if (c == '\n' && ++s->nl > 1) return 0;
+            if (ch == '\n' && ++s->nl > 1) return 0;
             return ++s->ws <= 2 + 4 * s->depth && s->ws <= JS_MAX_WS;
         }
         s->ws = 0;
         s->nl = 0;
     }
+    js_frame* f = s->depth > 0 ? &s->fr[s->depth - 1] : NULL;
+    const js_node* fn = f ? js_n(c, f->node) : NULL;
     switch (s->mode) {
-    case JS_VALUE: return js_value_start(s, c);
-    case JS_ARR_FIRST: if (c == ']') return js_close(s); return js_value_start(s, c);
-    case JS_OBJ_FIRST: if (c == '}') return js_close(s);
-                       if (c == '"') { s->mode = JS_STR; s->key = 1; return 1; } return 0;
-    case JS_OBJ_KEY: if (c == '"') { s->mode = JS_STR; s->key = 1; return 1; } return 0;
-    case JS_COLON: if (c == ':') { s->mode = JS_VALUE; return 1; } return 0;
-    case JS_AFTER: {
-        char top = (char)s->stack[s->depth - 1];
-        if (c == ',') { s->mode = top == 'o' ? JS_OBJ_KEY : JS_VALUE; return 1; }
-        if ((c == '}' && top == 'o') || (c == ']' && top == 'a')) return js_close(s);
+    case JS_VALUE: return js_value_start(c, s, s->cur, ch);
+    case JS_ARR_FIRST:
+        if (ch == ']') { if (fn && fn->min_items > 0) return 0; return js_close(s); }
+        if (fn && fn->max_items == 0) return 0;
+        f->count = 1;
+        s->cur = fn ? fn->items : -1;
+        return js_value_start(c, s, s->cur, ch);
+    case JS_OBJ_FIRST:
+        if (ch == '}') { if (fn && fn->required) return 0; return js_close(s); }
+        if (ch == '"') return js_key_start(c, s);
         return 0;
-    }
+    case JS_OBJ_KEY: if (ch == '"') return js_key_start(c, s); return 0;
+    case JS_COLON:
+        if (ch != ':') return 0;
+        s->mode = JS_VALUE;
+        s->cur = fn && fn->n_keys > 0 && f->prop >= 0 ? fn->key_child[f->prop] : -1;
+        return 1;
+    case JS_AFTER:
+        if (f->kind == 'o') {
+            if (ch == '}') { if (fn && (fn->required & ~f->seen)) return 0; return js_close(s); }
+            if (ch == ',') {
+                if (fn && fn->n_keys > 0) {
+                    uint64_t all = fn->n_keys >= 64 ? ~0ull : (1ull << fn->n_keys) - 1;
+                    if (!(all & ~f->seen)) return 0;   /* no key is left to write */
+                }
+                s->mode = JS_OBJ_KEY;
+                return 1;
+            }
+            return 0;
+        }
+        if (ch == ']') { if (fn && f->count < fn->min_items) return 0; return js_close(s); }
+        if (ch == ',') {
+            if (fn && fn->max_items >= 0 && f->count >= fn->max_items) return 0;
+            f->count++;
+            s->cur = fn ? fn->items : -1;
+            s->mode = JS_VALUE;
+            return 1;
+        }
+        return 0;
     case JS_STR:
-        if (c == '"') { s->mode = s->key ? JS_COLON : JS_AFTER; return 1; }
-        if (c == '\\') { s->mode = JS_STR_ESC; return 1; }
-        return c >= 0x20;
+        if (ch == '"') { s->mode = s->key ? JS_COLON : JS_AFTER; return 1; }
+        if (ch == '\\') { s->mode = JS_STR_ESC; return 1; }
+        return ch >= 0x20;
     case JS_STR_ESC:
-        if (c == 'u') { s->mode = JS_STR_U; s->u_n = 0; return 1; }
-        if (c && strchr("\"\\/bfnrt", c)) { s->mode = JS_STR; return 1; }
+        if (ch == 'u') { s->mode = JS_STR_U; s->u_n = 0; return 1; }
+        if (ch && strchr("\"\\/bfnrt", ch)) { s->mode = JS_STR; return 1; }
         return 0;
     case JS_STR_U:
-        if (!js_hex(c)) return 0;
+        if (!js_hex(ch)) return 0;
         if (++s->u_n == 4) s->mode = JS_STR;
         return 1;
     case JS_NUM: {
         /* 1 '-', 2 '0', 3 digits, 4 '.', 5 fraction, 6 'e', 7 exponent sign, 8 exponent */
-        int d = c >= '0' && c <= '9';
+        int d = ch >= '0' && ch <= '9';
+        int frac = !s->num_int;
         switch (s->num) {
-        case 1: if (c == '0') { s->num = 2; return 1; } if (d) { s->num = 3; return 1; } return 0;
+        case 1: if (ch == '0') { s->num = 2; return 1; } if (d) { s->num = 3; return 1; } return 0;
         case 2: case 3:
             if (d && s->num == 3) return 1;
-            if (c == '.') { s->num = 4; return 1; }
-            if (c == 'e' || c == 'E') { s->num = 6; return 1; }
+            if (frac && ch == '.') { s->num = 4; return 1; }
+            if (frac && (ch == 'e' || ch == 'E')) { s->num = 6; return 1; }
             break;
         case 4: if (d) { s->num = 5; return 1; } return 0;
-        case 5: if (d) return 1; if (c == 'e' || c == 'E') { s->num = 6; return 1; } break;
-        case 6: if (c == '+' || c == '-') { s->num = 7; return 1; } if (d) { s->num = 8; return 1; } return 0;
+        case 5: if (d) return 1; if (ch == 'e' || ch == 'E') { s->num = 6; return 1; } break;
+        case 6: if (ch == '+' || ch == '-') { s->num = 7; return 1; } if (d) { s->num = 8; return 1; } return 0;
         case 7: if (d) { s->num = 8; return 1; } return 0;
         case 8: if (d) return 1; break;
         }
-        /* the number has ended; this byte follows it */
-        s->mode = JS_AFTER;
-        return js_step(s, c);
+        if (d) return 0;   /* "01" */
+        s->mode = JS_AFTER;   /* the number has ended; this byte follows it */
+        return js_step(c, s, ch);
     }
     case JS_LIT: {
         const char* w = js_lits[s->lit];
-        if (c != w[s->lit_i]) return 0;
+        if (ch != w[s->lit_i]) return 0;
         if (w[++s->lit_i] == 0) s->mode = JS_AFTER;
         return 1;
+    }
+    case JS_SET: {
+        uint64_t m = 0;
+        int complete = 0;
+        for (int i = 0; i < 64; i++) {
+            if (!(s->mask >> i & 1)) continue;
+            int e = js_cand(c, s, i);
+            if (c->str_len[e] > s->pos && (unsigned char)c->pool[c->str_off[e] + s->pos] == ch) m |= 1ull << i;
+            if (c->str_len[e] == s->pos) complete = 1;
+        }
+        if (m) { s->mask = m; s->pos++; return js_set_check(c, s); }
+        if (complete && !s->set_key) { s->mode = JS_AFTER; return js_step(c, s, ch); }   /* a number value ended */
+        return 0;
     }
     default: return 0;   /* JS_DONE: nothing may follow */
     }
@@ -2134,21 +2275,91 @@ void st_json_set_token(int64_t h, int id, const char* s, int n) {
     memcpy(c->tok[id], s, (size_t)n);
     c->tok_n[id] = n;
 }
+void st_json_schema_clear(int64_t h) {
+    js_ctx* c = (js_ctx*)(intptr_t)h;
+    for (int i = 0; i < c->n_nodes; i++) {
+        free(c->nodes[i].lits); free(c->nodes[i].keys); free(c->nodes[i].key_child);
+    }
+    c->n_nodes = 0; c->n_str = 0; c->pool_n = 0;
+}
 void st_json_free(int64_t h) {
     js_ctx* c = (js_ctx*)(intptr_t)h;
     if (!c) return;
+    st_json_schema_clear(h);
     for (int i = 0; i < c->n_vocab; i++) free(c->tok[i]);
-    free(c->tok); free(c->tok_n); free(c);
+    free(c->tok); free(c->tok_n);
+    free(c->nodes); free(c->pool); free(c->str_off); free(c->str_len);
+    free(c);
 }
-void st_json_reset(int64_t h, int lead_ws) {
+int st_json_node_new(int64_t h) {
     js_ctx* c = (js_ctx*)(intptr_t)h;
-    memset(&c->st, 0, sizeof(c->st));
+    if (c->n_nodes == c->cap_nodes) {
+        c->cap_nodes = c->cap_nodes ? c->cap_nodes * 2 : 16;
+        c->nodes = (js_node*)realloc(c->nodes, (size_t)c->cap_nodes * sizeof(js_node));
+    }
+    js_node* n = &c->nodes[c->n_nodes];
+    memset(n, 0, sizeof(*n));
+    n->types = JT_ANY; n->items = -1; n->min_items = 0; n->max_items = -1;
+    return c->n_nodes++;
+}
+void st_json_node_set(int64_t h, int id, int types, int items, int min_items, int max_items) {
+    js_ctx* c = (js_ctx*)(intptr_t)h;
+    if (id < 0 || id >= c->n_nodes) return;
+    js_node* n = &c->nodes[id];
+    n->types = types; n->items = items; n->min_items = min_items; n->max_items = max_items;
+}
+static int js_add_str(js_ctx* c, const char* s, int len) {
+    if (c->pool_n + len > c->pool_cap) {
+        while (c->pool_n + len > c->pool_cap) c->pool_cap = c->pool_cap ? c->pool_cap * 2 : 4096;
+        c->pool = (char*)realloc(c->pool, (size_t)c->pool_cap);
+    }
+    if (c->n_str == c->cap_str) {
+        c->cap_str = c->cap_str ? c->cap_str * 2 : 64;
+        c->str_off = (int*)realloc(c->str_off, (size_t)c->cap_str * sizeof(int));
+        c->str_len = (int*)realloc(c->str_len, (size_t)c->cap_str * sizeof(int));
+    }
+    memcpy(c->pool + c->pool_n, s, (size_t)len);
+    c->str_off[c->n_str] = c->pool_n;
+    c->str_len[c->n_str] = len;
+    c->pool_n += len;
+    return c->n_str++;
+}
+/* An allowed value (enum / const), written as JSON. At most 64 per node. */
+int st_json_node_lit(int64_t h, int id, const char* raw, int len) {
+    js_ctx* c = (js_ctx*)(intptr_t)h;
+    if (id < 0 || id >= c->n_nodes || len <= 0) return 0;
+    if (c->nodes[id].n_lits >= 64) return 0;
+    int e = js_add_str(c, raw, len);
+    js_node* n = &c->nodes[id];
+    n->lits = (int*)realloc(n->lits, (size_t)(n->n_lits + 1) * sizeof(int));
+    n->lits[n->n_lits++] = e;
+    return 1;
+}
+/* An object key (JSON-encoded, with its quotes) and its value's node. At most 64 per node. */
+int st_json_node_key(int64_t h, int id, const char* raw, int len, int child, int required) {
+    js_ctx* c = (js_ctx*)(intptr_t)h;
+    if (id < 0 || id >= c->n_nodes || len < 2) return 0;
+    if (c->nodes[id].n_keys >= 64) return 0;
+    int e = js_add_str(c, raw, len);
+    js_node* n = &c->nodes[id];
+    n->keys = (int*)realloc(n->keys, (size_t)(n->n_keys + 1) * sizeof(int));
+    n->key_child = (int*)realloc(n->key_child, (size_t)(n->n_keys + 1) * sizeof(int));
+    if (required) n->required |= 1ull << n->n_keys;
+    n->keys[n->n_keys] = e;
+    n->key_child[n->n_keys] = child;
+    n->n_keys++;
+    return 1;
+}
+void st_json_reset(int64_t h, int root, int lead_ws) {
+    js_ctx* c = (js_ctx*)(intptr_t)h;
+    memset(&c->st, 0, offsetof(js_state, fr));
     c->st.mode = JS_VALUE;
+    c->st.cur = root;
     c->st.lead = (uint8_t)(lead_ws != 0);
 }
 int st_json_feed(int64_t h, const char* s, int n) {
     js_ctx* c = (js_ctx*)(intptr_t)h;
-    for (int i = 0; i < n; i++) if (!js_step(&c->st, (unsigned char)s[i])) return 0;
+    for (int i = 0; i < n; i++) if (!js_step(c, &c->st, (unsigned char)s[i])) return 0;
     return 1;
 }
 int st_json_done(int64_t h) { return ((js_ctx*)(intptr_t)h)->st.mode == JS_DONE; }
@@ -2157,13 +2368,19 @@ typedef struct { js_ctx* c; float* logits; } js_mask_ctx;
 static void js_mask_task(void* ctx_, int64_t i0, int64_t i1, int tid) {
     (void)tid;
     js_mask_ctx* m = (js_mask_ctx*)ctx_;
-    js_ctx* c = m->c;
+    const js_ctx* c = m->c;
+    const js_state* st = &c->st;
+    js_state s;
     for (int64_t id = i0; id < i1; id++) {
         const char* t = c->tok[id];
         int good = t != NULL;
         if (good) {
-            js_state s = c->st;
-            for (int k = 0; k < c->tok_n[id] && good; k++) good = js_step(&s, (unsigned char)t[k]);
+            /* a token of n bytes can only reach the top n+1 frames: copy just those */
+            int nt = c->tok_n[id];
+            int k = st->depth < nt + 1 ? st->depth : nt + 1;
+            memcpy(&s, st, offsetof(js_state, fr));
+            memcpy(&s.fr[st->depth - k], &st->fr[st->depth - k], (size_t)k * sizeof(js_frame));
+            for (int i = 0; i < nt && good; i++) good = js_step(c, &s, (unsigned char)t[i]);
         }
         if (!good) m->logits[id] = -1e30f;
     }

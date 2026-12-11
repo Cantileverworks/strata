@@ -163,11 +163,18 @@ void      st_rope_table(const int32_t* pos, int n_tok, int n_rot, float theta, f
                         const float* ff, float* out);
 int       st_env_int(const char* name, int fallback);  /* integer environment variable */
 
-/* ---- JSON-constrained sampling (format json, tool calls) ------------------- */
+/* ---- JSON-constrained sampling (format json / schema, tool calls) --------- */
 int64_t   st_json_new(int n_vocab);                     /* every token disallowed until set */
 void      st_json_set_token(int64_t h, int id, const char* s, int n);  /* the token's bytes */
 void      st_json_free(int64_t h);
-void      st_json_reset(int64_t h, int lead_ws);        /* expect a JSON object (lead_ws: a line break may come first) */
+/* A schema as nodes. types: bits 1 object, 2 array, 4 string, 8 number, 16 integer,
+ * 32 boolean, 64 null. Node -1 is any value; an object node with no keys takes any keys. */
+void      st_json_schema_clear(int64_t h);
+int       st_json_node_new(int64_t h);                  /* any value, until set */
+void      st_json_node_set(int64_t h, int id, int types, int items, int min_items, int max_items);
+int       st_json_node_lit(int64_t h, int id, const char* raw, int len);   /* enum value as JSON; 0 if full */
+int       st_json_node_key(int64_t h, int id, const char* raw, int len, int child, int required);  /* "key" with quotes */
+void      st_json_reset(int64_t h, int root, int lead_ws);   /* expect root (-1: any object); lead_ws: a line break may come first */
 int       st_json_feed(int64_t h, const char* s, int n);   /* 0 if the bytes are invalid */
-int       st_json_done(int64_t h);                      /* the object is complete */
+int       st_json_done(int64_t h);                      /* the value is complete */
 int       st_json_mask(int64_t h, float* logits, int n_vocab);  /* -1e30 on tokens that cannot follow */

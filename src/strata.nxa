@@ -694,6 +694,7 @@ struct Gen {
     schema: string;       // a JSON schema the reply should follow (asked for in the prompt)
     tools: bool;          // tools were given: <tool_call> blocks are JSON-checked and parsed
     tool_names: []string;
+    tool_params: []string;   // each tool's parameters schema, as JSON text
 }
 
 struct Outcome {
@@ -929,7 +930,166 @@ fn read_format(g: *Gen, j: Json, openai: bool): Result[void] {
 
 fn schema_prompt(g: *Gen): string {
     if (g.schema == "") { return ""; }
-    return "Respond with a JSON object that follows this JSON schema:\n" + g.schema;
+    return "Respond with JSON that follows this JSON schema:\n" + g.schema;
+}
+
+// ---- a JSON schema as checker nodes ----
+//
+// Each schema becomes a node the checker follows while the reply is written: the
+// types allowed, an object's keys (required ones, no others), enum / const
+// values, array items and their count. Local $refs ($defs, definitions) work,
+// recursive ones included. What isn't covered (string patterns and lengths,
+// number ranges, unions of two objects) is left to the model.
+
+// The types a schema names ("type" as a string or a list), as checker bits.
+fn type_bits(s: Json): int {
+    let t = s.get("type");
+    let names: []string;
+    if (t.is_string()) { names.push(t.as_string()); }
+    if (t.is_array()) { for (i, t.len()) { names.push(t.get(i).as_string()); } }
+    let b = 0;
+    for (n in names) {
+        if (n == "object") { b = b | 1; }
+        else if (n == "array") { b = b | 2; }
+        else if (n == "string") { b = b | 4; }
+        else if (n == "number") { b = b | 8; }
+        else if (n == "integer") { b = b | 16; }
+        else if (n == "boolean") { b = b | 32; }
+        else if (n == "null") { b = b | 64; }
+    }
+    if (b == 0) {
+        if (s.has("properties")) { b = 1; }
+        else if (s.has("items")) { b = 2; }
+    }
+    return b;
+}
+
+// The schema a local $ref points at ("#", "#/$defs/X", "#/definitions/X", ...).
+fn schema_at(root: Json, ref: string): Json {
+    if (ref == "#") { return root; }
+    if (!ref.starts_with("#/")) { return json.null(); }
+    let cur = root;
+    for (part in ref.substring(2, -1).split("/")) {
+        cur = cur.get(part.replace("~1", "/").replace("~0", "~"));
+    }
+    return cur;
+}
+
+// A schema with $refs at its top followed (a chain of them, not a loop).
+fn schema_deref(s: Json, root: Json): Json {
+    let cur = s;
+    let n = 0;
+    while (cur.is_object() && cur.has("$ref") && n < 16) {
+        cur = schema_at(root, cur.get("$ref").as_string());
+        n++;
+    }
+    return cur;
+}
+
+// The node for a schema; a $ref gets one node however often it is used, which
+// is what lets a schema refer to itself.
+fn schema_node(h: long, s: Json, root: Json, memo: *map[string]int, depth: int): int {
+    if (depth > 48 || !s.is_object()) { return -1; }
+    if (s.has("$ref")) {
+        let ref = s.get("$ref").as_string();
+        if (memo.has(ref)) { return (*memo)[ref]; }
+        let id = st_json_node_new(h);
+        (*memo)[ref] = id;
+        schema_fill(h, id, schema_at(root, ref), root, memo, depth + 1, false);
+        return id;
+    }
+    let id = st_json_node_new(h);
+    schema_fill(h, id, s, root, memo, depth + 1, false);
+    return id;
+}
+
+fn schema_fill(h: long, id: int, s0: Json, root: Json, memo: *map[string]int, depth: int, nullable: bool) {
+    let s = schema_deref(s0, root);
+    if (depth > 48 || !s.is_object()) { return; }
+    let all = s.get("allOf");
+    if (all.is_array() && all.len() == 1) { schema_fill(h, id, all.get(0), root, memo, depth + 1, nullable); return; }
+    let alts = s.get("anyOf");
+    if (!alts.is_array()) { alts = s.get("oneOf"); }
+    if (alts.is_array() && alts.len() > 0) {
+        // X or null (how optional fields are written) narrows to X; other unions take any value
+        let only = json.null();
+        let n_main = 0;
+        let has_null = false;
+        for (i, alts.len()) {
+            let a = schema_deref(alts.get(i), root);
+            if (type_bits(a) == 64 && !a.has("enum")) { has_null = true; } else { only = alts.get(i); n_main++; }
+        }
+        if (n_main == 1) { schema_fill(h, id, only, root, memo, depth + 1, nullable || has_null); }
+        return;
+    }
+    // enum / const: these values and no others
+    let vals = json.array();
+    if (s.has("const")) { vals.push(s.get("const")); }
+    if (s.get("enum").is_array()) { for (i, s.get("enum").len()) { vals.push(s.get("enum").get(i)); } }
+    if (vals.len() > 0 && vals.len() <= 63) {
+        for (i, vals.len()) {
+            let raw = json.stringify(vals.get(i));
+            st_json_node_lit(h, id, raw, len(raw));
+        }
+        if (nullable) { st_json_node_lit(h, id, "null", 4); }
+        return;
+    }
+    let types = type_bits(s);
+    if (types == 0) { types = 127; }
+    if (nullable) { types = types | 64; }
+    let items = -1;
+    let min_items = 0;
+    let max_items = -1;
+    if ((types & 2) != 0) {
+        if (s.get("items").is_object()) { items = schema_node(h, s.get("items"), root, memo, depth + 1); }
+        if (jnum(s, "minItems")) { min_items = s.get("minItems").as_int(); }
+        if (jnum(s, "maxItems")) { max_items = s.get("maxItems").as_int(); }
+    }
+    let props = s.get("properties");
+    let open = s.has("additionalProperties") && !(s.get("additionalProperties").is_bool() && !s.get("additionalProperties").as_bool());
+    if ((types & 1) != 0 && props.is_object() && props.len() > 0 && props.len() <= 64 && !open) {
+        let req = s.get("required");
+        for (k in props.keys()) {
+            let child = schema_node(h, props.get(k), root, memo, depth + 1);
+            let needed = 0;
+            if (req.is_array()) {
+                for (i, req.len()) { if (req.get(i).as_string() == k) { needed = 1; } }
+            }
+            let raw = json.stringify(json.string(k));
+            st_json_node_key(h, id, raw, len(raw), child, needed);
+        }
+    }
+    st_json_node_set(h, id, types, items, min_items, max_items);
+}
+
+// The root node for a schema given as text (-1 if it does not parse).
+fn schema_root(h: long, text: string): int {
+    let root: Json = json.parse(text);
+    if (!root.ok() || !root.is_object()) { return -1; }
+    let memo: map[string]int;
+    return schema_node(h, root, root, &memo, 0);
+}
+
+// What a call in <tool_call> tags must look like: {"name": one of the tools,
+// "arguments": an object}, the arguments following the tool's parameters when
+// there is only one tool.
+fn tool_call_root(h: long, g: *Gen): int {
+    let root = st_json_node_new(h);
+    let name = st_json_node_new(h);
+    for (n in g.tool_names) {
+        let raw = json.stringify(json.string(n));
+        st_json_node_lit(h, name, raw, len(raw));
+    }
+    let args = -1;
+    if (len(g.tool_params) == 1 && g.tool_params[0] != "") { args = schema_root(h, g.tool_params[0]); }
+    if (args < 0) {
+        args = st_json_node_new(h);
+        st_json_node_set(h, args, 1, -1, 0, -1);
+    }
+    st_json_node_key(h, root, "\"name\"", 6, name, 1);
+    st_json_node_key(h, root, "\"arguments\"", 11, args, 1);
+    st_json_node_set(h, root, 1, -1, 0, -1);
+    return root;
 }
 
 fn unload(srv: *Server) {
@@ -1013,6 +1173,19 @@ fn chunk_for(kind: int, name: string, id: string, piece: string, first: bool): s
     return "data: " + json.stringify(j) + "\n\n";
 }
 
+fn gpu_error(): string {
+    let s: string = sv_error();
+    return s;
+}
+
+// Whether the last failure was the GPU's (a lost device, a failed submit): the
+// model is then reloaded on the next request rather than failing every one.
+fn gpu_failed(e: *Engine): bool {
+    if (e.m.n_gpu == 0 && !e.m.s_on) { return false; }
+    let s = gpu_error();
+    return s.contains("GPU work failed") || s.contains("submit failed");
+}
+
 // The JSON checker for the loaded model: every token's bytes, built once per model.
 fn ensure_jc(srv: *Server) {
     let e = &srv.e;
@@ -1062,6 +1235,7 @@ fn complete(srv: *Server, text: string, g: *Gen, kind: int, name: string, id: st
     let t0: float = st_now_ms();
     if (!model.eval(&e.m, &e.kv, rest, false)) {
         out.error = "the prompt could not be processed (context full?)";
+        if (gpu_failed(e)) { out.error = "the GPU failed: " + gpu_error(); }
         return out;
     }
     out.prompt_ms = st_now_ms() - t0;
@@ -1078,8 +1252,14 @@ fn complete(srv: *Server, text: string, g: *Gen, kind: int, name: string, id: st
     let jc_on = false;
     let call_at = -1;      // where the first call starts: nothing from there is streamed as text
     let scan = 0;          // where to look for the next call
-    if (g.json || g.tools) { ensure_jc(srv); }
-    if (g.json && !g.tools) { st_json_reset(srv.jc, 0); jc_on = true; }
+    let jroot = -1;   // the schema the JSON follows (-1: any object)
+    if (g.json || g.tools) {
+        ensure_jc(srv);
+        st_json_schema_clear(srv.jc);
+        if (g.tools) { jroot = tool_call_root(srv.jc, g); }
+        else if (g.schema != "") { jroot = schema_root(srv.jc, g.schema); }
+    }
+    if (g.json && !g.tools) { st_json_reset(srv.jc, jroot, 0); jc_on = true; }
     if (g.tools && len(tag) - 1 > hold) { hold = len(tag) - 1; }
     let d = tokenizer.Detok {};
     let all = "";
@@ -1108,7 +1288,7 @@ fn complete(srv: *Server, text: string, g: *Gen, kind: int, name: string, id: st
             if (at >= 0) {
                 if (call_at < 0) { call_at = at; }
                 // check what follows the tag (in the same token, if any) and the rest
-                st_json_reset(srv.jc, 1);   // Qwen writes "<tool_call>\n{...}" 
+                st_json_reset(srv.jc, jroot, 1);   // Qwen writes "<tool_call>\n{...}" 
                 let after = all.substring(at + len(tag), -1);
                 if (st_json_feed(srv.jc, after, len(after)) != 0) { jc_on = st_json_done(srv.jc) == 0; }
                 scan = len(all);
@@ -1146,7 +1326,11 @@ fn complete(srv: *Server, text: string, g: *Gen, kind: int, name: string, id: st
             emitted = safe;
         }
         let one = [id2];
-        if (!model.eval(&e.m, &e.kv, one, false)) { out.reason = "length"; break; }
+        if (!model.eval(&e.m, &e.kv, one, false)) {
+            out.reason = "length";
+            if (gpu_failed(e)) { out.error = "the GPU failed: " + gpu_error(); }
+            break;
+        }
     }
     // with tools the handler sends the rest, once the calls are taken out
     if (streaming && !g.tools && out.reason != "disconnected" && len(all) > emitted) {
@@ -1356,6 +1540,8 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
                 let tn = tool_fn(tools.get(i)).get("name").as_string();
                 if (tn == "") { return api.reply_error(req, 400, "every tool needs a function name"); }
                 g.tool_names.push(tn);
+                let tp = tool_fn(tools.get(i)).get("parameters");
+                if (tp.is_object()) { g.tool_params.push(json.stringify(tp)); } else { g.tool_params.push(""); }
             }
         }
         // "none" leaves the tools out of the prompt
@@ -1412,6 +1598,10 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
     }
     let oc = complete(srv, text, &g, kind, name, id, &st, streaming);
     let total_ms: float = st_now_ms() - t0;
+    if (oc.error.starts_with("the GPU failed")) {
+        io.eprintln(term.color(oc.error + "; the model is reloaded on the next request", "yellow"));
+        unload(srv);
+    }
     if (oc.error != "") {
         if (!streaming) { return api.reply_error(req, 500, oc.error); }
         let ej = json.object();

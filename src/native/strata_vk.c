@@ -310,6 +310,7 @@ static int type_slot(int type) {
 
 int sv_init(int device) {
     if (V.ready) return 1;
+    V.err[0] = 0;
     if (getenv("STRATA_NO_GPU")) return fail("disabled by STRATA_NO_GPU");
     if (!load_library()) return 0;
 
