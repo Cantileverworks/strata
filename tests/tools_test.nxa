@@ -80,6 +80,8 @@ fn main(args: []string): int {
     has("py unicode", tools.run_code(&c, "python", "print('caf\xC3\xA9 \xE2\x9C\x93')"), "caf\xC3\xA9");
     if (win) { check("shell", tools.run_code(&c, "shell", "Write-Output (2+3)"), "5"); }
     else { check("shell", tools.run_code(&c, "shell", "echo $((2+3))"), "5"); }
+    check("double escaped", tools.run_code(&c, "python", "x = 6\\nprint(x * 7)"), "42");
+    has("real backslash n kept", tools.run_code(&c, "python", "print('a\\nb'.count('\\n'))"), "1");
     has("bad lang", tools.run_code(&c, "ruby", "puts 1"), "error");
     if (fails == 0) { io.println("all tool checks passed"); } else { io.println(f"{fails} FAILED"); }
     return fails;

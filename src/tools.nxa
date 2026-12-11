@@ -133,6 +133,26 @@ fn defs(c: *ToolCfg): Json {
     return a;
 }
 
+// Said after the tool list when built-in tools are on: small models are trained
+// to answer "I can't browse the internet", and need telling that here they can.
+fn hint(names: []string): string {
+    let s = "These tools are real: when you call one, it runs on the user's computer and its result comes back to you. Use them instead of saying you cannot do something.";
+    if (names.contains("fetch_url")) { s += " fetch_url gives you live access to the internet: when the user gives a web address or asks about a web page, call fetch_url instead of saying you cannot browse."; }
+    if (names.contains("calculate")) { s += " Use calculate for arithmetic rather than working it out yourself."; }
+    if (names.contains("get_time")) { s += " Use get_time for today's date or the time."; }
+    if (names.contains("read_file")) { s += " list_files and read_file read the user's shared folder."; }
+    if (names.contains("run_code")) { s += " run_code runs code you write and gives you its output."; }
+    return s;
+}
+
+// What a call already made in this answer gets instead of running again, and
+// what calls get once the answer has used its tool rounds.
+let const REPEATED: string = "Not run again: this exact call was already made, and its result is above. Answer the user now with what you have.";
+let const NO_MORE: string = "Not run: the tool limit for one answer is reached. Answer the user now with what you have, without calling tools.";
+
+// A call's identity, to notice the same call made twice.
+fn call_key(name: string, args: Json): string { return name + " " + json.stringify(args); }
+
 // Runs one call. The result is text for the model; failures start with "error:".
 fn run(c: *ToolCfg, name: string, args: Json): string {
     if (!has(c, name)) { return "error: there is no tool called " + name; }
@@ -696,12 +716,23 @@ priv fn python_exe(): string {
 }
 
 fn run_code(c: *ToolCfg, lang0: string, code: string): string {
+    let res = run_code_once(c, lang0, code, true);
+    // Models sometimes escape their code twice, sending a literal \n for each line
+    // break: Python then fails on the first backslash. Run it once more, unescaped.
+    if (res.contains("unexpected character after line continuation character") && !code.contains("\n") && code.contains("\\n")) {
+        let fixed = code.replace("\\n", "\n").replace("\\t", "\t").replace("\\\"", "\"");
+        return run_code_once(c, lang0, fixed, false);
+    }
+    return res;
+}
+
+priv fn run_code_once(c: *ToolCfg, lang0: string, code: string, ask: bool): string {
     let lang = lang0.lower().trim();
     if (lang == "py" || lang == "python3") { lang = "python"; }
     if (lang == "sh" || lang == "bash" || lang == "powershell" || lang == "cmd") { lang = "shell"; }
     if (lang != "python" && lang != "shell") { return "error: language must be python or shell"; }
     if (code.trim() == "") { return "error: no code"; }
-    if (c.confirm) {
+    if (c.confirm && ask) {
         io.println(term_box(lang, code));
         io.print(f"Run this {lang} code? [y/N] ");
         io.flush();

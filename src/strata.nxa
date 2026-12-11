@@ -586,7 +586,7 @@ fn cmd_chat(o: *Opts): Result[void] {
         if (first && tools_on) {
             if (sys == "") { sys = e.tp.default_system; }
             if (sys != "") { sys += "\n\n"; }
-            sys += tools_prompt(tdefs);
+            sys += tools_prompt(tdefs) + "\n\n" + tools.hint(tools.names(&tc));
         }
         let text = chat.user_turn(&e.tp, sys, msg, first);
         if (pending_end) { text = chat.end_turn(&e.tp) + text; }
@@ -607,10 +607,12 @@ fn cmd_chat(o: *Opts): Result[void] {
             // the model may call tools: run them, give it the results, let it go on
             reply = generate_tools(&e, &s, o.n_predict, &st);
             let rounds = 0;
+            let last = false;
+            let made: []string;
             while (true) {
                 let calls = json.array();
                 let content = find_calls(reply, &tg, &calls);
-                if (calls.len() == 0 || rounds >= MAX_TOOL_ROUNDS) {
+                if (calls.len() == 0 || last) {
                     if (len(reply) > st.shown) { io.print(reply.substring(st.shown, -1)); }
                     break;
                 }
@@ -621,9 +623,16 @@ fn cmd_chat(o: *Opts): Result[void] {
                 for (k, calls.len()) {
                     let f = calls.get(k).get("function");
                     let tn = f.get("name").as_string();
-                    io.println(term.color("  > " + tn + " " + json.stringify(f.get("arguments")), "cyan"));
-                    let res = tools.run(&tc, tn, f.get("arguments"));
-                    io.println(term.dim(preview(res)));
+                    let key = tools.call_key(tn, f.get("arguments"));
+                    let res = "";
+                    if (rounds >= MAX_TOOL_ROUNDS) { res = tools.NO_MORE; }
+                    else if (made.contains(key)) { res = tools.REPEATED; }
+                    else {
+                        made.push(key);
+                        io.println(term.color("  > " + tn + " " + json.stringify(f.get("arguments")), "cyan"));
+                        res = tools.run(&tc, tn, f.get("arguments"));
+                        io.println(term.dim(preview(res)));
+                    }
                     if (resp != "") { resp += "\n"; }
                     resp += "<tool_response>\n" + res + "\n</tool_response>";
                 }
@@ -633,6 +642,7 @@ fn cmd_chat(o: *Opts): Result[void] {
                     io.println(term.dim("the tool results do not fit the context (--ctx)"));
                     break;
                 }
+                if (rounds >= MAX_TOOL_ROUNDS) { last = true; }
                 reply = generate_tools(&e, &s, o.n_predict, &st);
                 rounds++;
             }
@@ -1589,11 +1599,13 @@ fn oai_calls(calls: Json, stream: bool): Json {
 let const MAX_TOOL_ROUNDS: int = 8;
 
 // What ends the system prompt: the tools, then a JSON schema to follow.
-fn extra_for(g: *Gen, tdefs: Json): string {
+fn extra_for(g: *Gen, tdefs: Json, builtin: []string): string {
     let extra = schema_prompt(g);
     if (g.tools) {
         if (extra != "") { extra = "\n\n" + extra; }
-        extra = tools_prompt(tdefs) + extra;
+        let tp = tools_prompt(tdefs);
+        if (len(builtin) > 0) { tp += "\n\n" + tools.hint(builtin); }
+        extra = tp + extra;
     }
     return extra;
 }
@@ -1754,7 +1766,7 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
             return api.reply_error(req, 400, "suffix (fill-in-the-middle) is not supported");
         }
     } else {
-        let r = render_chat(&e.tp, j.get("messages"), extra_for(&g, tdefs));
+        let r = render_chat(&e.tp, j.get("messages"), extra_for(&g, tdefs, builtin));
         if (!r.ok()) { return api.reply_error(req, 400, r.error()); }
         text = r.value();
     }
@@ -1775,6 +1787,8 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
     let rp_content = "";
     let msgs = j.get("messages");
     let round = 0;
+    let last = false;      // the tool rounds are used up: this generation is the answer
+    let made: []string;    // calls run so far in this answer
     while (true) {
         let o1 = complete(srv, text, &g, kind, name, id, &st, streaming);
         oc.prompt_n += o1.prompt_n;
@@ -1800,7 +1814,8 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
         }
         rp_calls = theirs;
         // the client's own calls go back to it; so does a reply cut short
-        if (mine.len() == 0 || theirs.len() > 0 || o1.reason != "stop" || round >= MAX_TOOL_ROUNDS) { break; }
+        if (mine.len() == 0 || theirs.len() > 0 || o1.reason != "stop" || last) { break; }
+        let limit = round >= MAX_TOOL_ROUNDS;
         let am = json.object();
         am.set("role", json.string("assistant"));
         am.set("content", json.string(rp_content));
@@ -1809,15 +1824,24 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
         for (k, mine.len()) {
             let f = mine.get(k).get("function");
             let tn = f.get("name").as_string();
-            let t1: float = st_now_ms();
-            let res = tools.run(&srv.tc, tn, f.get("arguments"));
-            let tms: float = st_now_ms() - t1;
-            let targs = json.stringify(f.get("arguments"));
-            io.eprintln(term.dim(f"  tool {tn}({targs}): {len(res)} bytes in {tms:.0} ms"));
+            let key = tools.call_key(tn, f.get("arguments"));
+            let res = "";
+            if (limit) { res = tools.NO_MORE; }
+            else if (made.contains(key)) { res = tools.REPEATED; }
+            let ran = res == "";
+            if (ran) {
+                made.push(key);
+                let t1: float = st_now_ms();
+                res = tools.run(&srv.tc, tn, f.get("arguments"));
+                let tms: float = st_now_ms() - t1;
+                let targs = json.stringify(f.get("arguments"));
+                io.eprintln(term.dim(f"  tool {tn}({targs}): {len(res)} bytes in {tms:.0} ms"));
+            }
             let tm = json.object();
             tm.set("role", json.string("tool"));
             tm.set("content", json.string(res));
             msgs.push(tm);
+            if (!ran) { continue; }   // only calls that ran are shown and listed
             let u = json.object();
             u.set("name", json.string(tn));
             u.set("arguments", f.get("arguments"));
@@ -1826,10 +1850,11 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
             if (streaming && !api.send(&st, tool_chunk(kind, name, id, u))) { oc.reason = "disconnected"; }
         }
         if (oc.reason == "disconnected") { break; }
-        let r2 = render_chat(&e.tp, msgs, extra_for(&g, tdefs));
+        let r2 = render_chat(&e.tp, msgs, extra_for(&g, tdefs, builtin));
         if (!r2.ok()) { oc.error = r2.error(); break; }
         text = r2.value();
         round++;
+        if (limit) { last = true; }
     }
     let total_ms: float = st_now_ms() - t0;
     if (oc.error.starts_with("the GPU failed")) {
