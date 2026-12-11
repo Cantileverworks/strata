@@ -20,6 +20,7 @@ const char* sv_error(void);                   /* why sv_init failed */
 int64_t     sv_vram_total(void);              /* device-local heap size */
 int64_t     sv_vram_free(void);               /* budget left now, as the driver reports it */
 int64_t     sv_vram_mine(void);               /* bytes Strata holds */
+int64_t     sv_vram_over(void);               /* bytes in use past the driver's current budget (0 if within) */
 int         sv_unified(void);                 /* 1 on integrated GPUs (shared memory) */
 void        sv_shutdown(void);
 
@@ -27,6 +28,9 @@ int64_t     sv_alloc(int64_t bytes);          /* device-local buffer, zeroed. 0 
 void        sv_free(int64_t buf);
 int64_t     sv_alloc_host(int64_t bytes);     /* in system memory, for GPU copies (sv_copy); not counted as VRAM */
 void        sv_copy(int64_t src, int64_t src_off, int64_t dst, int64_t dst_off, int64_t bytes);  /* recorded in the batch */
+int         sv_has_xfer(void);                /* 1 when copies can run alongside compute (sv_xfer) */
+int         sv_xfer(int64_t src, int64_t src_off, int64_t dst, int64_t dst_off, int64_t bytes);  /* -> ticket, -1 if unavailable */
+void        sv_xfer_use(int ticket, int64_t dst);   /* the work recorded next waits for that copy (and reads dst) */
 int         sv_write(int64_t buf, int64_t off, const uint8_t* src, int64_t n);
 int         sv_read(int64_t buf, int64_t off, uint8_t* dst, int64_t n);
 
@@ -72,5 +76,6 @@ void        sv_stage_f32(int64_t buf, int64_t off, const float* src, int64_t n);
 void        sv_fetch_f32(int64_t buf, int64_t off, float* dst, int64_t n);
 int         sv_int8(void);                    /* 1 when prompt matmuls use int8 dot products */
 void        sv_set_int8(int on);              /* turn that off (or back on, where supported) */
+void        sv_set_mvq(int on);               /* int8 mat-vec for generation (on where int8 is) */
 int64_t     sv_stage_room(void);              /* bytes the staging and readback buffers hold per submit */
 void        sv_prof_report(void);              /* with STRATA_VK_DEBUG=2: GPU time per pipeline since the last report */

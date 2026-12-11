@@ -59,10 +59,11 @@ static void check_matmul(int type, int ntok) {
     double tol = (type == ST_F32 || type == ST_F16 || type == ST_Q4_K || type == ST_Q5_K || type == ST_Q6_K || type == ST_Q4_0 || type == ST_Q8_0) ? 1e-4 : 1e-2;
     /* int8 activations: x is rounded to 1/254 of its block's largest value */
     int q8 = ntok > 4 && sv_int8() && type != ST_F32 && type != ST_F16;
-    if (q8) tol = 4e-3;
+    int mvq = ntok <= 4 && sv_int8() && (type == ST_Q4_K || type == ST_Q6_K) && !(getenv("STRATA_MVQ") && atoi(getenv("STRATA_MVQ")) == 0);
+    if (q8 || mvq) tol = 4e-3;
     int ok = okr && maxrel < tol;
     if (!ok) fails++;
-    printf("gpu %-4s %-5s ntok=%-4d cols=%-5lld max scaled err %.2e  %s\n", ntok <= 4 ? "mv" : q8 ? "mmq" : "mm", st_type_name(type), ntok, (long long)cols, maxrel, ok ? "ok" : "FAIL");
+    printf("gpu %-4s %-5s ntok=%-4d cols=%-5lld max scaled err %.2e  %s\n",  mvq ? "mvq" : ntok <= 4 ? "mv" : q8 ? "mmq" : "mm", st_type_name(type), ntok, (long long)cols, maxrel, ok ? "ok" : "FAIL");
     sv_free(gw); sv_free(gx); sv_free(gy);
     st_free_u8(w); st_free_f32(x); st_free_f32(ref); st_free_f32(got);
 }

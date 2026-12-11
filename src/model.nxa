@@ -136,6 +136,13 @@ struct Model {
     s_n: int;                // positions s_kv holds
     s_bytes: long;           // system memory the streamed layers take
     s_did: bool;             // the last gpu_layers streamed
+    // With a transfer queue (s_w2 != 0), the next matrix is copied into the other
+    // buffer while one is used: matrices s_used.. of the batch, numbered l*7+which.
+    s_w2: long;
+    s_end_l: int;            // streamed layers of the current batch end here
+    s_issued: int; s_used: int;
+    s_tk0: int; s_tk1: int;  // tickets of the copies into s_w / s_w2
+    t_gpu: float; t_cpu: float; t_head: float;   // ms spent per part (profiling)
 }
 
 priv fn f32_tensor(g: *Gguf, name: string): *float32 {
@@ -279,6 +286,8 @@ fn release(m: *Model) {
     m.s_on = false;
     m.s.clear();
     m.s_bytes = 0;
+    m.s_w = 0;
+    m.s_w2 = 0;
     m.g_win = 0;
     m.g_old = 0;
     m.g_host = 0;
@@ -383,17 +392,24 @@ priv fn forward(m: *Model, kv: *KvCache, toks: []int, from: int, n: int, want_lo
     kvcache.ensure(kv, pos0 + n);
     let head_done = false;
     let l0 = m.n_gpu;
+    let t0: float = st_now_ms();
     if (m.n_gpu > 0) {
         if (!gpu_layers(m, kv, n, pos0, want_logits)) { return false; }
         head_done = m.g_head;
         if (m.s_did) { l0 = m.n_layers; }
     }
+    let t1: float = st_now_ms();
     cpu_layers(m, kv, n, pos0, l0, m.n_layers);
+    let t2: float = st_now_ms();
     if (want_logits && !head_done) {
         let eps: float32 = (float32)m.eps;
         st_rmsnorm(m.x + (long)(n - 1) * dim, m.out_norm, m.xb, dim, 1, eps);
         st_matmul(m.output, m.t_out, (long)m.vocab, dim, m.xb, m.logits, 1);
     }
+    let t3: float = st_now_ms();
+    m.t_gpu += t1 - t0;
+    m.t_cpu += t2 - t1;
+    m.t_head += t3 - t2;
     kv.n = pos0 + n;
     for (t, n) { kv.tokens.push(toks[from + t]); }
     if (m.n_gpu > 0) { m.g_n = kv.n; }
@@ -610,6 +626,7 @@ priv fn plan_with(m: *Model, max_ctx: int, page_size: int, want: int, reserve_mb
         // one layer's context, and the small vectors of every streamed layer
         let vecs: long = (dim * 2 + qdim + kvdim * 2 + (long)m.head_dim * 2) * 4;
         let sb: long = s_max_matrix(m) + (long)pages * pb + (long)m.n_layers * (vecs + 256 * 6);
+        if (sv_has_xfer() != 0) { sb += s_max_matrix(m); }   // a second buffer, filled while the first is used
         let k = fit_layers(m, free - used - sb, kv_layer, want);
         if (k > 0) {
             p.layers = k;
@@ -644,6 +661,8 @@ fn gpu_init(m: *Model, max_ctx: int, page_size: int, want: int, reserve_mb: int,
     m.s.clear();
     m.s_on = false;
     m.s_n = 0;
+    m.s_w = 0;
+    m.g_bytes = 0;
     let all_l = n;              // layers with a page table, K/V rows and GLayer entries
     if (p.stream) { all_l = m.n_layers; }
     let dim = (long)m.dim;
@@ -723,13 +742,47 @@ fn gpu_init(m: *Model, max_ctx: int, page_size: int, want: int, reserve_mb: int,
         m.g.push(G);
         st_progress_as("loading onto the GPU", (l + 1) * 100 / all_l, l + 1, all_l);
     }
-    if (p.stream) { s_init(m, n, pages); }
     st_progress_clear();
+    m.s_w2 = 0;
+    if (p.stream) {
+        m.s_w = sv_alloc(s_max_matrix(m));
+        if (sv_has_xfer() != 0 && st_env_int("STRATA_STREAM_OVERLAP", 1) != 0) { m.s_w2 = sv_alloc(s_max_matrix(m)); }
+    }
+    let head_bytes: long = 0;
     if (m.g_head) {
         m.g_out_norm = g_vec(m, m.out_norm, dim);
         m.g_output = g_weights(m, m.output, m.t_out, vocab, dim);
+        head_bytes = sv_weight_bytes(m.t_out, vocab, dim);
         if (m.g_output == 0) { m.g_head = false; }
     }
+    // Windows lowers a process's VRAM budget as it allocates, by however much the
+    // other programs use; past it, part of the model is moved to system memory
+    // and every token reads it over PCIe (several times slower than keeping
+    // those layers on the CPU). So check now, and give back what is over: the
+    // output head when that is enough, or else layers, which then stream.
+    let over: long = sv_vram_over();
+    if (over > 0 && st_env_int("STRATA_BUDGET_CHECK", 1) != 0) {
+        let need: long = over + 64 * 1048576;
+        if (m.g_head && head_bytes >= need) {
+            sv_free(m.g_output);
+            m.g_output = 0;
+            m.g_head = false;
+            m.g_bytes -= head_bytes;
+        } else {
+            let freed: long = head_bytes;
+            let k = n;
+            while (k > 1 && freed < need) {
+                k--;
+                freed += g_layer_bytes(m, k) + kv_layer;
+            }
+            if (k < n) {
+                sv_shutdown();
+                m.g.clear();
+                return gpu_init(m, max_ctx, page_size, k, reserve_mb, kv_type);
+            }
+        }
+    }
+    if (p.stream) { s_init(m, n, pages); }
     m.kvh = st_alloc_f32((long)all_l * 2 * C * kvdim);
     m.rope_tab = st_alloc_f32(C * half_rot * 2);
     m.n_gpu = n;
@@ -748,7 +801,7 @@ priv fn s_init(m: *Model, n: int, pages: int) {
     let ffn = (long)m.ffn;
     let ns = m.n_layers - n;
     let good = true;
-    m.s_w = sv_alloc(s_max_matrix(m));
+    if (m.s_w == 0) { m.s_w = sv_alloc(s_max_matrix(m)); }
     m.s_kv = sv_alloc_host((long)ns * pages * m.g_pb);
     if (m.s_w == 0 || m.s_kv == 0) { good = false; }
     let l = n;
@@ -785,6 +838,7 @@ priv fn s_init(m: *Model, n: int, pages: int) {
         for (i, len(m.s)) { sv_free(m.s[i].h); }
         m.s.clear();
         if (m.s_w != 0) { sv_free(m.s_w); m.s_w = 0; }
+        if (m.s_w2 != 0) { sv_free(m.s_w2); m.s_w2 = 0; }
         if (m.s_kv != 0) { sv_free(m.s_kv); m.s_kv = 0; }
         m.s_bytes = 0;
         return;
@@ -824,6 +878,61 @@ priv fn s_mat(m: *Model, h: long, off: long, type: int, rows: long, cols: long):
     return m.s_w;
 }
 
+// Where matrix idx (l * 7 + which) of a streamed layer is: its offset in the
+// layer's pinned buffer, type, and shape.
+struct SMat { h: long; off: long; type: int; rows: long; cols: long; }
+
+priv fn s_mat_at(m: *Model, idx: int): SMat {
+    let l = idx / 7;
+    let which = idx % 7;
+    let S = &m.s[l - m.n_gpu];
+    let dim = (long)m.dim;
+    let qdim = (long)m.n_heads * m.head_dim;
+    let kvdim = (long)m.n_kv * m.head_dim;
+    let ffn = (long)m.ffn;
+    if (which == 0) { return SMat { h: S.h, off: S.oq, type: S.tq, rows: qdim, cols: dim }; }
+    if (which == 1) { return SMat { h: S.h, off: S.okv, type: S.tk, rows: kvdim, cols: dim }; }
+    if (which == 2) { return SMat { h: S.h, off: S.ov, type: S.tv, rows: kvdim, cols: dim }; }
+    if (which == 3) { return SMat { h: S.h, off: S.oo, type: S.to, rows: dim, cols: qdim }; }
+    if (which == 4) { return SMat { h: S.h, off: S.og, type: S.tg, rows: ffn, cols: dim }; }
+    if (which == 5) { return SMat { h: S.h, off: S.ou, type: S.tu, rows: ffn, cols: dim }; }
+    return SMat { h: S.h, off: S.od, type: S.td, rows: dim, cols: ffn };
+}
+
+priv fn s_buf(m: *Model, k: int): long {
+    if (k % 2 == 0) { return m.s_w; }
+    return m.s_w2;
+}
+
+// Starts the copy of matrix idx, the batch's next, on the transfer queue.
+priv fn s_issue(m: *Model, idx: int) {
+    let a = s_mat_at(m, idx);
+    let t = sv_xfer(a.h, a.off, s_buf(m, m.s_issued), 0, sv_weight_bytes(a.type, a.rows, a.cols));
+    if (m.s_issued % 2 == 0) { m.s_tk0 = t; } else { m.s_tk1 = t; }
+    m.s_issued++;
+}
+
+// Matrix idx of a streamed layer, in VRAM by the time the work recorded next runs:
+// its copy was started while the previous matrix was in use, and this one starts
+// the next matrix's copy.
+priv fn s_mat_async(m: *Model, idx: int): long {
+    if (m.s_issued == m.s_used) { s_issue(m, idx); }
+    if (m.s_issued == m.s_used + 1 && idx + 1 < m.s_end_l * 7) { s_issue(m, idx + 1); }
+    let k = m.s_used;
+    let buf = s_buf(m, k);
+    let t = m.s_tk0;
+    if (k % 2 == 1) { t = m.s_tk1; }
+    let a = s_mat_at(m, idx);
+    if (t >= 0) {
+        sv_xfer_use(t, buf);
+    } else {
+        sv_copy(a.h, a.off, buf, 0, sv_weight_bytes(a.type, a.rows, a.cols));   // no transfer queue room
+    }
+    sv_set_weight_type(buf, a.type);
+    m.s_used++;
+    return buf;
+}
+
 // Matrix `which` (0 q, 1 k, 2 v, 3 o, 4 gate, 5 up, 6 down) of layer l, as a VRAM
 // buffer: resident for GPU layers, copied in (recorded now) for streamed ones.
 priv fn g_mat(m: *Model, l: int, which: int): long {
@@ -837,6 +946,7 @@ priv fn g_mat(m: *Model, l: int, which: int): long {
         if (which == 5) { return G.w_up; }
         return G.w_down;
     }
+    if (m.s_w2 != 0) { return s_mat_async(m, l * 7 + which); }
     let S = &m.s[l - m.n_gpu];
     let dim = (long)m.dim;
     let qdim = (long)m.n_heads * m.head_dim;
@@ -1062,13 +1172,25 @@ priv fn gpu_layers(m: *Model, kv: *KvCache, n: int, pos0: int, want_logits: bool
     if (per_submit < 1) { per_submit = 1; }
     let chunk0 = 0;
     for (l, last) {
-        // each streamed layer is a submit of its own: its copies take time too
+        // Streamed layers: with overlapped copies, up to maxl a batch (each matmul
+        // is a submission of its own then); without, each layer is a submit of
+        // its own, as its copies take time too.
         let streamed = l >= m.n_gpu;
-        if (l > 0 && (streamed || l % per_submit == 0)) {
+        let split = l > 0 && l % per_submit == 0 && !streamed;
+        if (streamed) {
+            if (m.s_w2 == 0) { split = true; } else { split = l == m.n_gpu || (l - m.n_gpu) % maxl == 0; }
+        }
+        if (split) {
             if (sv_end() == 0) { return false; }
             if (l <= m.n_gpu) { g_learn(m, l - chunk0, n); }
             chunk0 = l;
             sv_begin();
+            if (streamed) {
+                m.s_end_l = l + maxl;
+                if (m.s_end_l > last) { m.s_end_l = last; }
+                m.s_issued = 0;
+                m.s_used = 0;
+            }
         }
         let G = &m.g[l];
         let tab_off = l * m.g_pages;

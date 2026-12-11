@@ -48,6 +48,7 @@ fn main(args: []string): int {
     let l0 = (float)m.logits[0];
     io.eprintln(f"prompt eval ok={okp} kv.n={kv.n} logit0={l0}");
     if (!okp) { let e: string = sv_error(); io.eprintln("error: " + e); }
+    if (st_env_int("STRATA_PROFILE", 0) != 0) { io.eprintln(f"VRAM over budget after generation: {sv_vram_over() / 1048576} MiB"); }
     st_prof_report();
     sv_prof_report();
     let t_prompt: float = st_now_ms() - t0;
@@ -56,6 +57,8 @@ fn main(args: []string): int {
     let d = tokenizer.Detok {};
     let out: []int;
     st_prof_reset();
+    m.t_gpu = 0.0; m.t_cpu = 0.0; m.t_head = 0.0;
+    if (st_env_int("STRATA_PROFILE", 0) != 0) { io.eprintln(f"VRAM over budget before generation: {sv_vram_over() / 1048576} MiB, mine {sv_vram_mine() / 1048576} MiB"); }
     let t1: float = st_now_ms();
     for (i, n_gen) {
         if (len(args) > 5) {
@@ -83,6 +86,10 @@ fn main(args: []string): int {
         model.eval(&m, &kv, one, false);
     }
     let t_gen: float = st_now_ms() - t1;
+    if (st_env_int("STRATA_PROFILE", 0) != 0) {
+        io.eprintln(f"time in forward: gpu {m.t_gpu:.0} ms, cpu layers {m.t_cpu:.0} ms, cpu head {m.t_head:.0} ms, outside forward {t_gen - m.t_gpu - m.t_cpu - m.t_head:.0} ms");
+    }
+    if (st_env_int("STRATA_PROFILE", 0) != 0) { io.eprintln(f"VRAM over budget after generation: {sv_vram_over() / 1048576} MiB"); }
     st_prof_report();
     sv_prof_report();
     io.println("");

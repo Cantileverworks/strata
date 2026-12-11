@@ -1,0 +1,142 @@
+#version 450
+// Matrix-vector product for generation with 8-bit integer dot products:
+// y[t][row] = dot(W[row], x[t]), x quantized by quant_act.comp (32 int8 values
+// and (d, d * sum) per 32). The same lane layout as mv.comp, but the weights
+// stay integers: 4 values per dotPacked4x8 instead of 4 conversions to float and
+// a float dot. When the GPU runs at low clocks between the bursts of a model
+// split with the CPU, the float kernel was bound by those instructions.
+//
+// One warp computes NR = 4 rows; one token per z.
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_integer_dot_product : require
+
+#define NR 4
+layout(local_size_x = 32) in;
+
+layout(std430, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, binding = 0) readonly buffer W4 { uvec4 w4[]; };   // same buffer, 16-byte loads
+layout(std430, binding = 1) readonly buffer XQ { uvec4 xq4[]; };
+layout(std430, binding = 1) readonly buffer XQ1 { uint xq[]; };    // same buffer, words
+layout(std430, binding = 2) buffer Y { float y[]; };
+layout(std430, binding = 3) readonly buffer XD { vec2 xd[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+    uint x_blk;      // first quantized block of token 0
+    uint y_off;      // in floats
+    uint ld;         // y stride (floats) between tokens
+    uint accumulate; // 1: y += result
+} pc;
+
+shared float red[NR][32];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row0 = gl_WorkGroupID.x * NR;
+    uint t = gl_WorkGroupID.z;
+    uint xb = pc.x_blk + t * (pc.cols / 32u);    // this token's first x block
+    uint rr[NR];
+    [[unroll]] for (uint r = 0u; r < NR; r++) rr[r] = min(row0 + r, pc.rows - 1u);
+    float sum[NR];
+    [[unroll]] for (uint r = 0u; r < NR; r++) sum[r] = 0.0;
+    uint nb = pc.cols / 256u;
+
+#if TYPE == 12
+    // Q4_K: 8 lanes per block. Lane jj = (c, half) reads 16 bytes of qs: the low
+    // nibbles are values 16*half.. of sub-block 2c, the high ones of sub-block 2c+1.
+    uint jj = lane & 7u;
+    uint c = jj >> 1, half_ = jj & 1u;
+    uint s0 = 2u * c;
+    for (uint b = lane >> 3; b < nb; b += 4u) {
+        uint k0 = xb + b * 8u + s0;               // x blocks of sub-blocks 2c, 2c+1
+        uvec4 xa = xq4[k0 * 2u + half_];
+        uvec4 xc = xq4[(k0 + 1u) * 2u + half_];
+        vec2 da = xd[k0], dc = xd[k0 + 1u];
+        [[unroll]] for (uint r = 0u; r < NR; r++) {
+            uint blk = (rr[r] * nb + b) * 9u;
+            uvec4 hd = w4[blk];
+            uvec4 q = w4[blk + 1u + jj];
+            vec2 dm = unpackHalf2x16(hd.x);
+            uint sc0, mn0, sc1, mn1;
+            if (c < 2u) {
+                uint lo = hd.y >> (8u * s0), hi = hd.z >> (8u * s0);
+                sc0 = lo & 63u; sc1 = (lo >> 8) & 63u;
+                mn0 = hi & 63u; mn1 = (hi >> 8) & 63u;
+            } else {
+                uint sh = 8u * (s0 - 4u);
+                uint e = hd.w >> sh, a = hd.y >> sh, m6 = hd.z >> sh;
+                sc0 = (e & 0xFu) | ((a >> 6) & 3u) << 4;
+                sc1 = ((e >> 8) & 0xFu) | ((a >> 14) & 3u) << 4;
+                mn0 = ((e >> 4) & 0xFu) | ((m6 >> 6) & 3u) << 4;
+                mn1 = ((e >> 12) & 0xFu) | ((m6 >> 14) & 3u) << 4;
+            }
+            uvec4 lo = q & 0x0F0F0F0Fu, hi = (q >> 4) & 0x0F0F0F0Fu;
+            int i0 = dotPacked4x8EXT(int(lo.x), int(xa.x)) + dotPacked4x8EXT(int(lo.y), int(xa.y))
+                   + dotPacked4x8EXT(int(lo.z), int(xa.z)) + dotPacked4x8EXT(int(lo.w), int(xa.w));
+            int i1 = dotPacked4x8EXT(int(hi.x), int(xc.x)) + dotPacked4x8EXT(int(hi.y), int(xc.y))
+                   + dotPacked4x8EXT(int(hi.z), int(xc.z)) + dotPacked4x8EXT(int(hi.w), int(xc.w));
+            float s = dm.x * (da.x * float(sc0) * float(i0) + dc.x * float(sc1) * float(i1));
+            // the mins: once per sub-block, with the whole x block's sum
+            if (half_ == 0u) s -= dm.y * (float(mn0) * da.y + float(mn1) * dc.y);
+            sum[r] += s;
+        }
+    }
+#elif TYPE == 14
+    // Q6_K: 16 lanes per block, 2 blocks per step. Lane (n, p) reads ql words 16n+p
+    // and 16n+8+p and qh word 32+8n+p: 4 values at l = 4p.. in each of 4 groups,
+    // which are word p of x blocks 4n .. 4n+3.
+    uint g = lane & 15u;
+    uint n = g >> 3, p = g & 7u;
+    uint sh = 8u * (p >> 2);
+    for (uint b = lane >> 4; b < nb; b += 2u) {
+        uint k0 = xb + b * 8u + n * 4u;
+        int x1 = int(xq[k0 * 8u + p]), x2 = int(xq[(k0 + 1u) * 8u + p]);
+        int x3 = int(xq[(k0 + 2u) * 8u + p]), x4 = int(xq[(k0 + 3u) * 8u + p]);
+        float d1 = xd[k0].x, d2 = xd[k0 + 1u].x, d3 = xd[k0 + 2u].x, d4 = xd[k0 + 3u].x;
+        [[unroll]] for (uint r = 0u; r < NR; r++) {
+            uint base = (rr[r] * nb + b) * 53u;
+            uint qa = w[base + 16u * n + p];
+            uint qb2 = w[base + 16u * n + 8u + p];
+            uint qh = w[base + 32u + 8u * n + p];
+            uint sw0 = w[base + 48u + 2u * n], sw1 = w[base + 49u + 2u * n];
+            float d = unpackHalf2x16(w[base + 52u]).x;
+            float s1 = float(int(sw0 << (24u - sh)) >> 24);
+            float s2 = float(int(sw0 << (8u - sh)) >> 24);
+            float s3 = float(int(sw1 << (24u - sh)) >> 24);
+            float s4 = float(int(sw1 << (8u - sh)) >> 24);
+            // 6-bit values 0..63 per byte, then minus 32 as signed bytes: flip bit 5
+            // and copy it into bits 6 and 7
+            uint u1 = (qa & 0x0F0F0F0Fu) | ((qh & 0x03030303u) << 4);
+            uint u2 = (qb2 & 0x0F0F0F0Fu) | ((qh & 0x0C0C0C0Cu) << 2);
+            uint u3 = ((qa >> 4) & 0x0F0F0F0Fu) | (qh & 0x30303030u);
+            uint u4 = ((qb2 >> 4) & 0x0F0F0F0Fu) | ((qh >> 2) & 0x30303030u);
+            u1 ^= 0x20202020u; u2 ^= 0x20202020u; u3 ^= 0x20202020u; u4 ^= 0x20202020u;
+            u1 |= ((u1 & 0x20202020u) << 1) | ((u1 & 0x20202020u) << 2);
+            u2 |= ((u2 & 0x20202020u) << 1) | ((u2 & 0x20202020u) << 2);
+            u3 |= ((u3 & 0x20202020u) << 1) | ((u3 & 0x20202020u) << 2);
+            u4 |= ((u4 & 0x20202020u) << 1) | ((u4 & 0x20202020u) << 2);
+            sum[r] += d * (s1 * d1 * float(dotPacked4x8EXT(int(u1), x1)) + s2 * d2 * float(dotPacked4x8EXT(int(u2), x2))
+                         + s3 * d3 * float(dotPacked4x8EXT(int(u3), x3)) + s4 * d4 * float(dotPacked4x8EXT(int(u4), x4)));
+        }
+    }
+#endif
+
+    // sum the 32 lanes: subgroup-free, through shared memory
+    [[unroll]] for (uint r = 0u; r < NR; r++) red[r][lane] = sum[r];
+    barrier();
+    [[unroll]] for (uint off = 16u; off > 0u; off >>= 1) {
+        if (lane < off) {
+            [[unroll]] for (uint r = 0u; r < NR; r++) red[r][lane] += red[r][lane + off];
+        }
+        barrier();
+    }
+    if (lane < NR) {
+        uint row = row0 + lane;
+        if (row < pc.rows) {
+            uint o = pc.y_off + t * pc.ld + row;
+            if (pc.accumulate != 0u) y[o] += red[lane][0];
+            else y[o] = red[lane][0];
+        }
+    }
+}

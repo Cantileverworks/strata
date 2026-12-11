@@ -39,7 +39,7 @@
     X(CmdDispatch) X(CmdPipelineBarrier) X(CmdCopyBuffer) X(CmdFillBuffer) X(QueueSubmit) \
     X(CreateFence) X(WaitForFences) X(ResetFences) X(DeviceWaitIdle) X(DestroyPipeline) \
     X(DestroyPipelineLayout) X(DestroyDescriptorSetLayout) X(DestroyDescriptorPool) \
-    X(DestroyCommandPool) X(DestroyFence)
+    X(DestroyCommandPool) X(DestroyFence) X(CreateSemaphore) X(DestroySemaphore) X(QueueWaitIdle)
 
 #define SV_DECL(name) static PFN_vk##name vk##name;
 static PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr;
@@ -60,15 +60,17 @@ typedef struct {
     int host;        /* in system memory (sv_alloc_host), not VRAM */
     uint8_t* map;    /* sv_alloc_host_mapped: where the CPU sees it */
     int cached;      /* ... and CPU reads from it are cached (fast) */
+    int use_batch, use_item;   /* the compute segment that last read it (sv_xfer_use) */
 } sv_buffer;
 
 #define SV_MAX_BUFFERS 4096
 #define SV_STAGE_BYTES ((int64_t)64 << 20)
 #define SV_MAX_SETS 8192
 #define SV_MAX_FETCH 64
+#define SV_MAX_ITEMS 512
 
 enum { P_MV = 0, P_MM = 8, P_RMSNORM = 16, P_ELT, P_ROPE, P_KV_STORE, P_ATTN, P_ATTN_MERGE, P_ATTN_D256, P_KV_STORE_Q8, P_ATTN_Q8, P_ATTN_Q8_D256, P_QUANT_ACT, P_ATTN_PF, P_ATTN_PF_Q8,
-       P_MMQ, P_COUNT = P_MMQ + 8 };
+       P_MMQ, P_MVQ = P_MMQ + 8, P_COUNT = P_MVQ + 8 };
 
 /* Partial results of split attention (see sv_attention): made at init, since
  * buffers cannot be created while a command buffer is being recorded. */
@@ -82,6 +84,7 @@ static int64_t g_attn_part;
 #define SV_XQ_BYTES ((int64_t)8 << 20)
 static int64_t g_qx, g_qd;
 static int g_int8;              /* 1: use mmq for quantized weights */
+static int g_mvq = 1;           /* 1: and mvq for generation (STRATA_MVQ=0 turns it off) */
 static struct { int64_t x, x_off, cols; int n_tok, valid; } g_qc;
 static int g_vk_debug;
 static double g_prof_ms[64];
@@ -122,8 +125,21 @@ static struct {
     VkPipeline pipes[P_COUNT];
     VkDescriptorPool dpool;
     VkCommandPool cpool;
-    VkCommandBuffer cmd;
+    VkCommandBuffer cmd;     /* the command buffer being recorded (the current segment) */
     VkFence fence;
+    /* Copies on a transfer queue that overlap compute (sv_xfer): a batch is then
+     * a list of items, compute segments and copies, submitted in the order they
+     * were recorded, each waiting on the semaphore of the item it depends on. */
+    uint32_t tfam;
+    VkQueue tqueue;
+    VkCommandPool tpool;
+    int has_xfer;
+    VkCommandBuffer segs[SV_MAX_ITEMS]; int n_segs, seg_used;
+    VkCommandBuffer xcbs[SV_MAX_ITEMS]; int n_xcbs, x_used;
+    struct { int xfer; VkCommandBuffer cb; VkSemaphore wait; VkSemaphore sig[4]; int nsig; } items[SV_MAX_ITEMS * 2];
+    int n_items, cur_item;
+    VkSemaphore sems[SV_MAX_ITEMS * 4]; int sem_waited[SV_MAX_ITEMS * 4]; int n_sems, sem_used;
+    int batch;
     int recording;
     int64_t dummy;
     double last_ms;
@@ -181,6 +197,12 @@ static int create_raw_buffer(int64_t size, uint32_t memtype_pref_flags, int host
     bi.size = (VkDeviceSize)size;
     bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    uint32_t fams[2] = { V.qfam, V.tfam };
+    if (V.has_xfer) {   /* the transfer queue writes buffers that compute reads */
+        bi.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        bi.queueFamilyIndexCount = 2;
+        bi.pQueueFamilyIndices = fams;
+    }
     if (vkCreateBuffer(V.dev, &bi, NULL, out_buf) != VK_SUCCESS) return 0;
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(V.dev, *out_buf, &req);
@@ -248,9 +270,10 @@ static int create_pipelines(void) {
         if (!strcmp(src->name, "quant_act")) slot = P_QUANT_ACT;
         if (!strcmp(src->name, "attn_pf")) slot = P_ATTN_PF;
         if (!strcmp(src->name, "attn_pf_q8")) slot = P_ATTN_PF_Q8;
-        if (!strncmp(src->name, "mmq_", 4)) {
+        if (!strncmp(src->name, "mmq_", 4) || !strncmp(src->name, "mvq_", 4)) {
             if (!V.has_dot) continue;
-            for (int t = 0; type_names[t]; t++) if (!strcmp(src->name + 4, type_names[t])) slot = P_MMQ + t;
+            int base = src->name[1] == 'm' ? P_MMQ : P_MVQ;
+            for (int t = 0; type_names[t]; t++) if (!strcmp(src->name + 4, type_names[t])) slot = base + t;
         }
         if (slot < 0) continue;
         VkShaderModuleCreateInfo mci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
@@ -380,14 +403,23 @@ int sv_init(int device) {
     }
     dotf.pNext = NULL;
 
+    /* a transfer-only family (the copy engines) for copies that overlap compute */
+    V.tfam = UINT32_MAX;
+    const char* xenv = getenv("STRATA_XFER");
+    if (!(xenv && atoi(xenv) == 0))
+        for (uint32_t i = 0; i < nq; i++)
+            if ((qf[i].queueFlags & VK_QUEUE_TRANSFER_BIT) && !(qf[i].queueFlags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT))) { V.tfam = i; break; }
     float prio = 1.0f;
-    VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
-    qci.queueFamilyIndex = V.qfam;
-    qci.queueCount = 1;
-    qci.pQueuePriorities = &prio;
+    VkDeviceQueueCreateInfo qci[2] = { { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO }, { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO } };
+    qci[0].queueFamilyIndex = V.qfam;
+    qci[0].queueCount = 1;
+    qci[0].pQueuePriorities = &prio;
+    qci[1].queueFamilyIndex = V.tfam;
+    qci[1].queueCount = 1;
+    qci[1].pQueuePriorities = &prio;
     VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
-    dci.queueCreateInfoCount = 1;
-    dci.pQueueCreateInfos = &qci;
+    dci.queueCreateInfoCount = V.tfam != UINT32_MAX ? 2 : 1;
+    dci.pQueueCreateInfos = qci;
     dci.enabledExtensionCount = n_enable;
     dci.ppEnabledExtensionNames = enable;
     if (V.has_dot) { dotf.shaderIntegerDotProduct = VK_TRUE; dci.pNext = &dotf; }
@@ -395,6 +427,13 @@ int sv_init(int device) {
 #define SV_LOAD_D(name) vk##name = (PFN_vk##name)vkGetDeviceProcAddr(V.dev, "vk" #name); if (!vk##name) return fail("missing vk" #name);
     SV_DEVICE_FNS(SV_LOAD_D)
     vkGetDeviceQueue(V.dev, V.qfam, 0, &V.queue);
+    if (V.tfam != UINT32_MAX) {
+        vkGetDeviceQueue(V.dev, V.tfam, 0, &V.tqueue);
+        VkCommandPoolCreateInfo tpi = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+        tpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        tpi.queueFamilyIndex = V.tfam;
+        V.has_xfer = vkCreateCommandPool(V.dev, &tpi, NULL, &V.tpool) == VK_SUCCESS;
+    }
 
     if (!create_raw_buffer(SV_STAGE_BYTES, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1, &V.up_buf, &V.up_mem, NULL))
         return fail("staging buffer");
@@ -417,6 +456,8 @@ int sv_init(int device) {
     cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cai.commandBufferCount = 1;
     if (vkAllocateCommandBuffers(V.dev, &cai, &V.cmd) != VK_SUCCESS) return fail("command buffer");
+    V.segs[0] = V.cmd;
+    V.n_segs = 1;
     VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     if (vkCreateFence(V.dev, &fci, NULL, &V.fence) != VK_SUCCESS) return fail("fence");
     if (!create_pipelines()) return 0;
@@ -428,6 +469,7 @@ int sv_init(int device) {
         g_qd = sv_alloc(SV_XQ_BYTES / 4);
         g_int8 = g_qx && g_qd;
     }
+    g_mvq = !(getenv("STRATA_MVQ") && atoi(getenv("STRATA_MVQ")) == 0);
     g_vk_debug = getenv("STRATA_VK_DEBUG") ? atoi(getenv("STRATA_VK_DEBUG")) : 0;
     if (!V.dummy) { V.ready = 0; return fail("out of device memory"); }
     return 1;
@@ -451,6 +493,26 @@ int64_t sv_vram_free(void) {
     return (int64_t)(V.vram_total * 0.85) - V.mine;
 }
 
+/* Bytes of VRAM in use beyond what the driver now lets this process keep there
+ * (0 when within it, or when the driver cannot tell). Windows lowers the budget
+ * as a process allocates, so it is only meaningful after allocating; past it,
+ * the OS moves allocations to system memory and the GPU reads them over PCIe. */
+int64_t sv_vram_over(void) {
+    if (!V.ready || !V.has_budget || !vkGetPhysicalDeviceMemoryProperties2) return 0;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT bp = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT };
+    VkPhysicalDeviceMemoryProperties2 mp2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2 };
+    mp2.pNext = &bp;
+    vkGetPhysicalDeviceMemoryProperties2(V.phys, &mp2);
+    int64_t worst = 0;
+    for (uint32_t h = 0; h < mp2.memoryProperties.memoryHeapCount; h++) {
+        if (!(mp2.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
+        if (mp2.memoryProperties.memoryHeaps[h].size < ((VkDeviceSize)1 << 30)) continue;   /* the small BAR window */
+        int64_t over = (int64_t)bp.heapUsage[h] - (int64_t)bp.heapBudget[h];
+        if (over > worst) worst = over;
+    }
+    return worst;
+}
+
 void sv_shutdown(void) {
     g_attn_part = 0;
     g_qx = g_qd = 0; g_int8 = 0; g_qc.valid = 0;
@@ -462,6 +524,9 @@ void sv_shutdown(void) {
     vkDestroyDescriptorSetLayout(V.dev, V.dsl, NULL);
     vkDestroyDescriptorPool(V.dev, V.dpool, NULL);
     vkDestroyCommandPool(V.dev, V.cpool, NULL);
+    if (V.has_xfer) vkDestroyCommandPool(V.dev, V.tpool, NULL);
+    for (int i = 0; i < V.n_sems; i++) vkDestroySemaphore(V.dev, V.sems[i], NULL);
+    V.n_sems = 0; V.n_segs = 0; V.n_xcbs = 0; V.has_xfer = 0;
     vkDestroyFence(V.dev, V.fence, NULL);
     vkDestroyBuffer(V.dev, V.up_buf, NULL); vkFreeMemory(V.dev, V.up_mem, NULL);
     vkDestroyBuffer(V.dev, V.rb_buf, NULL); vkFreeMemory(V.dev, V.rb_mem, NULL);
@@ -482,6 +547,7 @@ static sv_buffer* B(int64_t h) {
 
 /* one-off command buffer for immediate transfers (outside a batch) */
 static VkCommandBuffer imm_begin(void) {
+    V.cmd = V.segs[0];
     vkResetCommandBuffer(V.cmd, 0);
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -751,19 +817,114 @@ int64_t sv_upload_weights(const uint8_t* src, int type, int64_t rows, int64_t co
 
 static double g_t0;
 
+/* A new semaphore for this batch (index into V.sems), or -1. */
+static int sem_new(void) {
+    if (V.sem_used == V.n_sems) {
+        if (V.n_sems >= SV_MAX_ITEMS * 4) return -1;
+        VkSemaphoreCreateInfo ci = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+        if (vkCreateSemaphore(V.dev, &ci, NULL, &V.sems[V.n_sems]) != VK_SUCCESS) return -1;
+        V.n_sems++;
+    }
+    V.sem_waited[V.sem_used] = 0;
+    return V.sem_used++;
+}
+
+/* Starts a compute segment: a command buffer of its own, submitted after the
+ * items before it and waiting on semaphore `wait` (-1: none). */
+static int open_segment(int wait) {
+    if (V.seg_used == V.n_segs) {
+        if (V.n_segs >= SV_MAX_ITEMS) return 0;
+        VkCommandBufferAllocateInfo cai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+        cai.commandPool = V.cpool;
+        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cai.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(V.dev, &cai, &V.segs[V.n_segs]) != VK_SUCCESS) return 0;
+        V.n_segs++;
+    }
+    VkCommandBuffer cb = V.segs[V.seg_used++];
+    vkResetCommandBuffer(cb, 0);
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cb, &bi);
+    V.cmd = cb;
+    V.cur_item = V.n_items++;
+    V.items[V.cur_item].xfer = 0;
+    V.items[V.cur_item].cb = cb;
+    V.items[V.cur_item].wait = wait >= 0 ? V.sems[wait] : VK_NULL_HANDLE;
+    V.items[V.cur_item].nsig = 0;
+    if (wait >= 0) V.sem_waited[wait] = 1;
+    return 1;
+}
+
 void sv_begin(void) {
     if (!V.ready || V.recording) return;
     vkResetDescriptorPool(V.dev, V.dpool, 0);
-    vkResetCommandBuffer(V.cmd, 0);
-    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(V.cmd, &bi);
+    V.batch++;
+    V.seg_used = 0;
+    V.x_used = 0;
+    V.n_items = 0;
+    V.sem_used = 0;
+    open_segment(-1);
     V.recording = 1;
     V.bs_used = 0;
     V.rb_used = 0;
     V.n_fetch = 0;
     g_qc.valid = 0;
     g_t0 = st_now_ms();
+}
+
+int sv_has_xfer(void) { return V.ready && V.has_xfer && g_vk_debug != 1 && g_vk_debug != 2; }
+
+/* Records a copy on the transfer queue, to run alongside the compute work
+ * recorded so far: it starts once the compute segment that last read `dst`
+ * (sv_xfer_use) has finished. Returns a ticket for sv_xfer_use, or -1 when
+ * there is no transfer queue (copy with sv_copy instead). */
+int sv_xfer(int64_t src, int64_t src_off, int64_t dst, int64_t dst_off, int64_t n) {
+    sv_buffer *a = B(src), *b = B(dst);
+    if (!sv_has_xfer() || !V.recording || !a || !b || n <= 0) return -1;
+    if (V.n_items + 2 > SV_MAX_ITEMS * 2 || V.sem_used + 2 > SV_MAX_ITEMS * 4) return -1;
+    if (V.x_used == V.n_xcbs) {
+        if (V.n_xcbs >= SV_MAX_ITEMS) return -1;
+        VkCommandBufferAllocateInfo cai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+        cai.commandPool = V.tpool;
+        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cai.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(V.dev, &cai, &V.xcbs[V.n_xcbs]) != VK_SUCCESS) return -1;
+        V.n_xcbs++;
+    }
+    int wait = -1;
+    if (b->use_batch == V.batch && b->use_item >= 0 && V.items[b->use_item].nsig < 4) {
+        wait = sem_new();
+        if (wait < 0) return -1;
+        V.items[b->use_item].sig[V.items[b->use_item].nsig++] = V.sems[wait];
+        V.sem_waited[wait] = 1;
+    }
+    int sig = sem_new();
+    if (sig < 0) return -1;
+    VkCommandBuffer cb = V.xcbs[V.x_used++];
+    vkResetCommandBuffer(cb, 0);
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cb, &bi);
+    VkBufferCopy r = { (VkDeviceSize)src_off, (VkDeviceSize)dst_off, (VkDeviceSize)n };
+    vkCmdCopyBuffer(cb, a->buf, b->buf, 1, &r);
+    vkEndCommandBuffer(cb);
+    int i = V.n_items++;
+    V.items[i].xfer = 1;
+    V.items[i].cb = cb;
+    V.items[i].wait = wait >= 0 ? V.sems[wait] : VK_NULL_HANDLE;
+    V.items[i].sig[0] = V.sems[sig];
+    V.items[i].nsig = 1;
+    return sig;
+}
+
+/* Waits for a copy from sv_xfer before the work recorded next (which reads `dst`). */
+void sv_xfer_use(int ticket, int64_t dst) {
+    if (ticket < 0 || !V.recording) return;
+    vkEndCommandBuffer(V.cmd);
+    if (!open_segment(ticket)) return;
+    sv_buffer* b = B(dst);
+    if (b) { b->use_batch = V.batch; b->use_item = V.cur_item; }
 }
 
 static void barrier(VkPipelineStageFlags src, VkAccessFlags sa, VkPipelineStageFlags dst, VkAccessFlags da) {
@@ -776,19 +937,44 @@ static void barrier(VkPipelineStageFlags src, VkAccessFlags sa, VkPipelineStageF
 int sv_end(void) {
     if (!V.recording) return 0;
     vkEndCommandBuffer(V.cmd);
-    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &V.cmd;
     V.recording = 0;
-    VkResult r = vkQueueSubmit(V.queue, 1, &si, V.fence);
+    double t_rec = st_now_ms() - g_t0;
+    /* items in recording order: each waits only on an item before it */
+    int last_c = 0, any_x = 0;
+    for (int i = 0; i < V.n_items; i++) if (!V.items[i].xfer) last_c = i;
+    VkResult r = VK_SUCCESS;
+    for (int i = 0; i < V.n_items && r == VK_SUCCESS; i++) {
+        VkPipelineStageFlags ws = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &V.items[i].cb;
+        if (V.items[i].wait != VK_NULL_HANDLE) {
+            si.waitSemaphoreCount = 1;
+            si.pWaitSemaphores = &V.items[i].wait;
+            si.pWaitDstStageMask = &ws;
+        }
+        si.signalSemaphoreCount = (uint32_t)V.items[i].nsig;
+        si.pSignalSemaphores = V.items[i].sig;
+        any_x |= V.items[i].xfer;
+        r = vkQueueSubmit(V.items[i].xfer ? V.tqueue : V.queue, 1, &si, i == last_c ? V.fence : VK_NULL_HANDLE);
+    }
+    V.cmd = V.segs[0];
     if (r != VK_SUCCESS) { snprintf(V.err, sizeof V.err, "submit failed (%d)", (int)r); return 0; }
     r = vkWaitForFences(V.dev, 1, &V.fence, VK_TRUE, UINT64_MAX);
+    if (r == VK_SUCCESS && any_x) r = vkQueueWaitIdle(V.tqueue);
     if (r != VK_SUCCESS) { snprintf(V.err, sizeof V.err, "GPU work failed (%d%s)", (int)r, r == VK_ERROR_DEVICE_LOST ? ", device lost" : ""); return 0; }
     vkResetFences(V.dev, 1, &V.fence);
+    /* a copy nobody waited for leaves its semaphore signaled: replace it */
+    for (int i = 0; i < V.sem_used; i++) {
+        if (V.sem_waited[i]) continue;
+        vkDestroySemaphore(V.dev, V.sems[i], NULL);
+        VkSemaphoreCreateInfo ci = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+        vkCreateSemaphore(V.dev, &ci, NULL, &V.sems[i]);
+    }
     if (V.n_fetch) rb_invalidate();
     for (int i = 0; i < V.n_fetch; i++) memcpy(V.fetch[i].dst, V.rb_ptr + V.fetch[i].off, (size_t)V.fetch[i].n);
     V.last_ms = st_now_ms() - g_t0;
-    if (g_vk_debug == 3) fprintf(stderr, "[submit %.1f ms]", V.last_ms);
+    if (g_vk_debug == 3) fprintf(stderr, "[submit %.1f ms, recording %.1f]", V.last_ms, t_rec);
     return 1;
 }
 
@@ -842,7 +1028,7 @@ static void dispatch(int pipe, const int64_t* bufs, int nbuf, const void* pc, ui
                      uint32_t gx, uint32_t gy, uint32_t gz) {
     if (!V.recording || !V.pipes[pipe]) return;
     /* anything but a matmul may write the cached matmul input */
-    if (pipe != P_QUANT_ACT && !(pipe >= P_MV && pipe < P_MM + 8) && !(pipe >= P_MMQ && pipe < P_MMQ + 8)) g_qc.valid = 0;
+    if (pipe != P_QUANT_ACT && !(pipe >= P_MV && pipe < P_MM + 8) && !(pipe >= P_MMQ && pipe < P_MVQ + 8)) g_qc.valid = 0;
     VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
     ai.descriptorPool = V.dpool;
     ai.descriptorSetCount = 1;
@@ -894,7 +1080,21 @@ void sv_matmul(int64_t w, int64_t rows, int64_t cols, int64_t x, int64_t x_off,
     if (slot < 0) return;
     uint32_t pc[8] = { (uint32_t)rows, (uint32_t)cols, (uint32_t)x_off, (uint32_t)y_off, (uint32_t)rows, (uint32_t)accumulate, (uint32_t)n_tok, 0 };
     int64_t bufs[3] = { w, x, y };
-    if (n_tok <= 4) dispatch(P_MV + slot, bufs, 3, pc, sizeof pc, (uint32_t)((rows + 3) / 4), 1, (uint32_t)n_tok);
+    if (n_tok <= 4 && g_int8 && g_mvq && V.pipes[P_MVQ + slot] && (int64_t)n_tok * cols * 2 <= SV_XQ_BYTES) {
+        /* int8 mat-vec: x quantized once (cached across the matmuls that share it) */
+        if (!(g_qc.valid && g_qc.x == x && g_qc.x_off == x_off && g_qc.cols == cols && g_qc.n_tok == n_tok)) {
+            uint32_t qp[2] = { (uint32_t)x_off, (uint32_t)(n_tok * cols / 32) };
+            int64_t qb[3] = { x, g_qx, g_qd };
+            int64_t groups = (n_tok * cols / 32 + 255) / 256;
+            dispatch(P_QUANT_ACT, qb, 3, qp, sizeof qp, (uint32_t)groups, 1, 1);
+            g_qc.x = x; g_qc.x_off = x_off; g_qc.cols = cols; g_qc.n_tok = n_tok; g_qc.valid = 1;
+        }
+        uint32_t mp[6] = { (uint32_t)rows, (uint32_t)cols, 0, (uint32_t)y_off, (uint32_t)rows, (uint32_t)accumulate };
+        int64_t mb[4] = { w, g_qx, y, g_qd };
+        dispatch(P_MVQ + slot, mb, 4, mp, sizeof mp, (uint32_t)((rows + 3) / 4), 1, (uint32_t)n_tok);
+        if (y == x) g_qc.valid = 0;
+    }
+    else if (n_tok <= 4) dispatch(P_MV + slot, bufs, 3, pc, sizeof pc, (uint32_t)((rows + 3) / 4), 1, (uint32_t)n_tok);
     else if (g_int8 && V.pipes[P_MMQ + slot]) {
         /* tokens per pass: as many as the scratch holds, in whole 128-token tiles */
         int64_t per = SV_XQ_BYTES / cols / 128 * 128;
@@ -920,6 +1120,7 @@ void sv_matmul(int64_t w, int64_t rows, int64_t cols, int64_t x, int64_t x_off,
 }
 
 int sv_int8(void) { return g_int8; }
+void sv_set_mvq(int on) { g_mvq = on; }
 void sv_set_int8(int on) { g_int8 = on && V.has_dot && g_qx && g_qd; }
 
 void sv_rmsnorm(int64_t x, int64_t x_off, int64_t wt, int64_t w_off, int64_t out, int64_t o_off, int n, int rows, float eps) {

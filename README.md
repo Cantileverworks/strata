@@ -18,7 +18,8 @@ The GPU holds a copy of the active context, at f16, or at q8_0 when VRAM is tigh
 - **Any Vulkan GPU** (NVIDIA, AMD, Intel; discrete or integrated). Vulkan loads at run time, so the same binary falls back to the CPU on machines without it.
 - **Full offload where others split.** Strata allocates only what it uses, so a 7B Q4_K_M model fits entirely on a 6 GB card. On the same card at the same context, Ollama keeps 16% of the model on the CPU.
 - **Low-VRAM cards:** as many layers as fit go on the GPU and the rest run on the CPU. `--gpu-kv auto` stores the GPU copy of the context at q8_0 when f16 would push layers off the card.
-- **Models bigger than VRAM, with GPU-speed prompts:** the layers that don't fit still run on the GPU for prompts. Their weights sit in pinned RAM and are copied in by DMA, one matrix at a time, as each one is needed. Generation, where PCIe would be slower than reading RAM, runs them on the CPU from that same copy, so RAM holds them once. A 14B model (8.4 GB) on a 6 GB card processes prompts 3–4× faster than with those layers on the CPU, and faster than Ollama. `--stream off` turns it off.
+- **Models bigger than VRAM, with GPU-speed prompts:** the layers that don't fit still run on the GPU for prompts. Their weights sit in pinned RAM and are copied in by the GPU's copy engine, each matrix while the one before it is computed. Generation, where PCIe would be slower than reading RAM, runs them on the CPU from that same copy, so RAM holds them once. A 14B model (8.4 GB) on a 6 GB card processes prompts about 5× faster than with those layers on the CPU, and about twice as fast as Ollama. `--stream off` turns it off.
+- **Stays inside the VRAM it's given:** Windows lowers a program's VRAM budget as it allocates, depending on what else is running. After loading, Strata checks the driver's budget again and gives back the output head or layers if it's over, rather than letting Windows move part of the model to system RAM, which made every token several times slower and could lose the device.
 - **Long contexts without giving up layers:** when the whole context would still push layers (or the output head) off the GPU, Strata keeps only the newest part of it in VRAM and the older pages in RAM, copied in as each step needs them. Every layer stays on the GPU, chats shorter than the window run at full speed, and only long ones pay for the copies. On the 6 GB test card at `--ctx 32768`, that keeps the newest 23k tokens and the output head in VRAM instead of moving the head to the CPU.
 - **Sessions:** `strata chat <model> --session work` saves the conversation and its KV cache after every answer and maps them back in on the next run.
 - **Long chats keep their start:** when the context fills, Strata drops whole pages from the middle. The first exchange, including the system prompt, always stays.
@@ -152,11 +153,11 @@ Measured on a GTX 1660 SUPER (6 GB) with an i7-7700 and 32 GB of RAM, using qwen
 
 | | Ollama | Strata |
 |---|---|---|
-| 11-token prompt: generation | 24.2 tok/s | **35.8 tok/s** |
+| 11-token prompt: generation | 24.2 tok/s | **48.6 tok/s** |
 | ~500-token prompt: prompt processing | 137.7 tok/s | **414 tok/s** |
-| ~500-token prompt: generation | 25.7 tok/s | **35.7 tok/s** |
+| ~500-token prompt: generation | 25.7 tok/s | **45.4 tok/s** |
 | 2.9k-token prompt: prompt processing | 137.5 tok/s | **234 tok/s** |
-| 2.9k-token prompt: generation | 21.4 tok/s | **27.3 tok/s** |
+| 2.9k-token prompt: generation | 21.4 tok/s | **32–35 tok/s** |
 | CPU only (`num_gpu 0` / `--cpu`): ~500-token prompt, generation | 18.1 / 4.52 tok/s | **21.3** / 4.52 tok/s |
 
 Ollama's ~500-token figures are for a 489-token prompt; Strata's are from `strata bench` at 512 tokens.
@@ -169,10 +170,10 @@ qwen2.5-coder 14B Q4_K_M (an 8.4 GB file) on the same 6 GB card, 4096-token cont
 
 | | Ollama | Strata |
 |---|---|---|
-| prompt processing | 61 tok/s | **74–107 tok/s** |
-| generation | **5.0–5.2 tok/s** | 4.2 tok/s |
+| prompt processing | 46–58 tok/s | **117–122 tok/s** |
+| generation | **4.6 tok/s** | 4.1 tok/s |
 
-Without streaming, Strata's prompt speed here is 24 tok/s. Prompt speed varies from run to run because the copies share PCIe with everything else on the machine. Generation is behind Ollama's for models split between the GPU and CPU. Closing that gap is the next job.
+Without streaming, Strata's prompt speed here is 24 tok/s. Generation is about 10% behind Ollama's for this split: most of each token is the CPU's 19 layers and output head, read at about 19 GB/s, and the second streaming buffer costs Strata one GPU layer. In a split model both programs run the GPU at low clocks (the driver sees it idle for most of each token), so this machine's other GPU users make these numbers vary by 10–20% from run to run.
 
 On correctness, Strata's greedy output matches Ollama's token for token on short prompts. On long prompts the two diverge only at near-ties between top candidates, around 0.01–0.1 apart in logits. Both paths quantize activations to 8 bits for the matrix products (per 256 values on the CPU, per 32 on the GPU), so they can differ slightly from each other too.
 
@@ -220,12 +221,12 @@ gen_test <model.gguf> <prompt|@file> <n> [batch] [top]           # STRATA_NGL, S
 
 - At load, weights are uploaded once and repacked to 4-byte-aligned blocks. The CPU computes the embedding row and a RoPE table in double precision.
 - Each batch of tokens is recorded as a few command buffers of about 40 ms each. That size comes from measured timing: it keeps the desktop responsive, and longer single submissions were seen to hang the GPU under Windows.
-- Generation uses mat-vec kernels in which each warp computes 2–4 rows at once, so the activations are loaded once for all of them.
+- Generation uses mat-vec kernels in which each warp computes 2–4 rows at once, so the activations are loaded once for all of them. For Q4_K and Q6_K, the activations are first quantized to int8 per 32 values (shared by the matrices that read the same input), and the weights stay integers: 4 values per dot-product instruction instead of 4 conversions to float. That made generation on the 7B model 37% faster (35.5 to 48.6 tok/s), and it matters most when the GPU runs at low clocks.
 - Prompts use a tiled matmul with 128×128 tiles. Where the GPU has hardware 8-bit dot products (`VK_KHR_shader_integer_dot_product`, e.g. NVIDIA since Pascal, recent AMD and Intel), activations are first quantized to int8 per 32 values. Weights are unpacked to int8 in shared memory, and each thread multiplies 8 rows × 8 tokens with 4-way dot products. On a GTX 1660 SUPER that is 1.7–2.6× faster than the float kernel, which remains the fallback.
 - Attention for generation follows the flash-decoding pattern. A workgroup handles one KV head and every query head that shares it (GQA), so each K/V row is read once. When the context is long and there are few queries, it is split across workgroups and the partial results are merged.
 - Attention for prompt batches uses a tiled kernel: 64 query rows and 32 positions per step, scores and outputs computed like small matrix products from shared memory, and an online softmax.
 - When only recent context fits in VRAM, each layer keeps its newest pages in a ring of VRAM slots, and pages that leave the window are copied (GPU to RAM, by DMA) into a pinned system-memory pool. Before a layer's attention, its older pages are copied back into one bounce area shared by all layers, so the attention kernels still read everything from VRAM through the page table. The cost is PCIe bandwidth: with 2,000 tokens of a 7B model's context in RAM, generation went from 27.9 to 23.6 tok/s on the test machine, and prompt speed did not change. Output is the same token for token, including across context shifts and rewinds.
-- When layers don't fit, prompt batches still run them on the GPU. Each one's matrices are stored once in pinned RAM in the GPU layout, about 3 GB for the 14B model above. Before each matmul, that matrix is copied (about 10.8 GB/s over PCIe 3.0 x16) into one VRAM buffer sized for the largest matrix, and each layer is its own submit. Their context lives in a pinned pool too: before a layer's attention, its pages are copied into a VRAM area shared by those layers, and the pages the batch wrote are copied back. The CPU fills in the K/V of tokens it generated before the next prompt batch. Streamed layers aren't repacked for the CPU: where the layout allows (Q4_K, Q5_K, F16, F32), generation reads the pinned copy, which costs about 3% against the repacked layout and saves holding the weights twice. The output matches a run with every layer in VRAM token for token.
+- When layers don't fit, prompt batches still run them on the GPU. Each one's matrices are stored once in pinned RAM in the GPU layout, about 3 GB for the 14B model above. Matrices are copied (about 10.8 GB/s over PCIe 3.0 x16) into two VRAM buffers in turn, each sized for the largest matrix. The copies run on a transfer queue (the copy engines): each one waits only for the matmul that last read its buffer, and each matmul waits for its own copy, with a semaphore per dependency. So the next matrix arrives while the current one computes, and prompts on the 14B model above went from 77 to 118 tok/s. Without a transfer queue, one buffer is used and each layer is its own submit. Their context lives in a pinned pool too: before a layer's attention, its pages are copied into a VRAM area shared by those layers, and the pages the batch wrote are copied back. The CPU fills in the K/V of tokens it generated before the next prompt batch. Streamed layers aren't repacked for the CPU: where the layout allows (Q4_K, Q5_K, F16, F32), generation reads the pinned copy, which costs about 3% against the repacked layout and saves holding the weights twice. The output matches a run with every layer in VRAM token for token.
 - The CPU cache remains the source of truth. Each batch's new K/V rows are read back (about 114 KB per token for this model) and written into the CPU tiers. That is what makes sessions, compaction and context shift work no matter where the model runs.
 
 ## Limitations
@@ -235,8 +236,7 @@ gen_test <model.gguf> <prompt|@file> <n> [batch] [top]           # STRATA_NGL, S
 - There are no multimodal models yet.
 - With partial offload the output head stays on the CPU. On cards where it doesn't fit, that costs about 20 ms per token.
 - Only Q4_K is repacked for the CPU, and only for layers that are not streamed. Q6_K and the other types use the original layout.
-- Streamed copies and compute take turns on one GPU queue; overlapping them on a transfer queue would make prompts faster still.
-- Environment switches for comparison and debugging: `STRATA_INT8=0` (float prompt matmuls), `STRATA_ATTN_PF=0` (the old attention kernel for prompts), `STRATA_NO_REPACK=1` (no CPU repacking), `STRATA_STREAM_MIN=N` (the smallest batch that streams; 4), and `STRATA_VK_DEBUG=2` (GPU time per kernel).
+- Environment switches for comparison and debugging: `STRATA_INT8=0` (float prompt matmuls), `STRATA_ATTN_PF=0` (the old attention kernel for prompts), `STRATA_NO_REPACK=1` (no CPU repacking), `STRATA_STREAM_MIN=N` (the smallest batch that streams; 4), `STRATA_STREAM_OVERLAP=0` or `STRATA_XFER=0` (no transfer queue), `STRATA_MVQ=0` (float mat-vec), `STRATA_BUDGET_CHECK=0` (keep everything planned even past the driver's budget), and `STRATA_VK_DEBUG=2` (GPU time per kernel).
 
 ## License
 
