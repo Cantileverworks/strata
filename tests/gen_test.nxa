@@ -19,12 +19,15 @@ fn main(args: []string): int {
     // STRATA_NGL: GPU layers (-1 all that fit, 0 CPU only)
     let ngl = st_env_int("STRATA_NGL", -1);
     let tg: float = st_now_ms();
+    // STRATA_GPU_CTX: tokens of context kept in VRAM (0 auto, -1 all); STRATA_CTX: context size
+    m.g_ctx_want = st_env_int("STRATA_GPU_CTX", 0);
+    cfg.max_ctx = st_env_int("STRATA_CTX", 4096);
     let r = model.gpu_init(&m, cfg.max_ctx, cfg.page_size, ngl, 256, st_env_int("STRATA_GPU_KV", 0));
     let tgu: float = st_now_ms() - tg;
     if (!r.ok()) { io.eprintln("GPU: " + r.error()); }
     if (m.n_gpu > 0) {
         let vr = (float)m.g_bytes / 1048576.0;
-        io.eprintln(f"GPU {model.gpu_name()}: {m.n_gpu}/{m.n_layers} layers, head {m.g_head}, {vr:.0} MiB VRAM, upload {tgu:.0} ms, {m.g_cap} tok/submit");
+        io.eprintln(f"GPU {model.gpu_name()}: {m.n_gpu}/{m.n_layers} layers, head {m.g_head}, {vr:.0} MiB VRAM, upload {tgu:.0} ms, {m.g_cap} tok/submit, window {m.g_win} pages");
     }
     if (m.n_gpu < m.n_layers) {
         let tl: float = st_now_ms();

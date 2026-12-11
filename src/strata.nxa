@@ -51,6 +51,7 @@ struct Opts {
     kv_cold: string = "q8_0";
     hot_window: int = 512;
     gpu_kv: string = "auto";   // GPU copy of the context: auto, f16, q8_0
+    gpu_ctx: int = 0;          // tokens of context kept in VRAM: 0 auto, -1 all, N recent N
     system: string;
     template: string;
     raw: bool;
@@ -115,6 +116,8 @@ fn usage() {
     io.println("  --kv-hot T --kv-cold T  KV precision of recent / older tokens: f16, q8_0, q4_0");
     io.println("  --hot-window N        recent tokens kept hot (512)");
     io.println("  --gpu-kv T            context copy in VRAM: auto (f16 if the model fits, else q8_0), f16, q8_0");
+    io.println("  --gpu-ctx N|all|auto  context kept in VRAM: auto keeps only the newest tokens there (older ones in RAM)");
+    io.println("                        when the whole context would push layers off the GPU; N forces a window of N tokens");
     io.println("  --batch N             prompt tokens per batch (256)");
     io.println("  --prompt-tokens N     bench prompt length (512)");
     io.println("  -p, --port N          serve: port (11435; Ollama itself uses 11434)");
@@ -148,6 +151,9 @@ fn parse_args(args: []string): Result[Opts] {
         else if (a == "--kv-cold") { o.kv_cold = v; }
         else if (a == "--hot-window") { o.hot_window = io.to_int(v); }
         else if (a == "--gpu-kv") { o.gpu_kv = v; }
+        else if (a == "--gpu-ctx") {
+            if (v == "all") { o.gpu_ctx = -1; } else if (v == "auto") { o.gpu_ctx = 0; } else { o.gpu_ctx = io.to_int(v); }
+        }
         else if (a == "--system") { o.system = v; }
         else if (a == "--template") { o.template = v; }
         else if (a == "-s" || a == "--session") { o.session = v; }
@@ -225,6 +231,7 @@ fn load_engine(o: *Opts): Result[Engine] {
     }
     if (o.gpu_layers != 0) {
         let gkv = gpu_kv_type(o.gpu_kv)?;
+        m.g_ctx_want = o.gpu_ctx;
         let r = model.gpu_init(&m, cfg.max_ctx, cfg.page_size, o.gpu_layers, o.vram_reserve, gkv);
         if (!r.ok()) { io.eprintln(term.dim("GPU: " + r.error() + "; running on the CPU")); }
     }
@@ -247,6 +254,7 @@ fn device_line(e: *Engine): string {
     let gpu = model.gpu_name();
     let kvn = "f16";
     if (m.g_kv_type == 8) { kvn = "q8_0"; }
+    if (m.g_win > 0) { kvn += f", the newest {m.g_win * m.g_page} tokens in VRAM and older ones in RAM"; }
     if (m.n_gpu == m.n_layers) { return f"{gpu}: all {m.n_layers} layers{head}, {mib(m.g_bytes)} VRAM (context {kvn})"; }
     return f"{gpu}: {m.n_gpu}/{m.n_layers} layers, {mib(m.g_bytes)} VRAM (context {kvn}); the rest on {cpu}";
 }
@@ -581,6 +589,7 @@ fn cmd_info(o: *Opts): Result[void] {
     io.println(f"  memory        {ctx_line}, {mib(tiered)} tiered (hot {o.hot_window} f16 + q8_0)");
     if (o.gpu_layers != 0) {
         let gkv = gpu_kv_type(o.gpu_kv)?;
+        m.g_ctx_want = o.gpu_ctx;
         let r = model.gpu_plan(&m, o.ctx, 64, o.gpu_layers, o.vram_reserve, gkv);
         if (r.ok() && r.value().layers > 0) {
             let p = r.value();
@@ -590,6 +599,9 @@ fn cmd_info(o: *Opts): Result[void] {
             let kvn = "f16";
             if (p.kv_type == 8) { kvn = "q8_0"; }
             io.println(f"  this machine  {model.gpu_name()}: {where}; {mib(p.bytes)} VRAM at --ctx {o.ctx} (context on the GPU at {kvn})");
+            if (p.win > 0) {
+                io.println(f"                the newest {p.win * 64} tokens stay in VRAM; older ones go to {mib(p.host_bytes)} of RAM and are copied in each step");
+            }
         } else if (r.ok()) {
             io.println("  this machine  the GPU has no room; CPU only");
         } else {

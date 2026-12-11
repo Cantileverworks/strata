@@ -25,6 +25,8 @@ void        sv_shutdown(void);
 
 int64_t     sv_alloc(int64_t bytes);          /* device-local buffer, zeroed. 0 if out of memory */
 void        sv_free(int64_t buf);
+int64_t     sv_alloc_host(int64_t bytes);     /* in system memory, for GPU copies (sv_copy); not counted as VRAM */
+void        sv_copy(int64_t src, int64_t src_off, int64_t dst, int64_t dst_off, int64_t bytes);  /* recorded in the batch */
 int         sv_write(int64_t buf, int64_t off, const uint8_t* src, int64_t n);
 int         sv_read(int64_t buf, int64_t off, uint8_t* dst, int64_t n);
 

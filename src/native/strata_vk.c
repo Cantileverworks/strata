@@ -57,6 +57,7 @@ typedef struct {
     int64_t size;
     int type;        /* for weights: the GGML type as stored (after any conversion) */
     int used;
+    int host;        /* in system memory (sv_alloc_host), not VRAM */
 } sv_buffer;
 
 #define SV_MAX_BUFFERS 4096
@@ -516,12 +517,35 @@ int64_t sv_alloc(int64_t bytes) {
     return slot + 1;
 }
 
+/* A buffer in system memory that the GPU can copy to and from (pinned, host
+ * visible). For data too big for VRAM that the GPU still needs now and then. */
+int64_t sv_alloc_host(int64_t bytes) {
+    if (!V.ready || bytes <= 0 || V.recording) return 0;
+    int slot = -1;
+    for (int i = 0; i < SV_MAX_BUFFERS; i++) if (!V.bufs[i].used) { slot = i; break; }
+    if (slot < 0) return 0;
+    int64_t size = (bytes + 255) & ~(int64_t)255;
+    sv_buffer* b = &V.bufs[slot];
+    if (V.unified) {
+        /* one memory for both: an ordinary buffer is already in system memory */
+        if (!create_raw_buffer(size, 0, 0, &b->buf, &b->mem, NULL)) return 0;
+    } else {
+        if (!create_raw_buffer(size, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1, &b->buf, &b->mem, NULL)) return 0;
+    }
+    b->size = size;
+    b->used = 1;
+    b->type = -1;
+    b->host = !V.unified;
+    if (!b->host) V.mine += size;
+    return slot + 1;
+}
+
 void sv_free(int64_t h) {
     sv_buffer* b = B(h);
     if (!b) return;
     vkDestroyBuffer(V.dev, b->buf, NULL);
     vkFreeMemory(V.dev, b->mem, NULL);
-    V.mine -= b->size;
+    if (!b->host) V.mine -= b->size;
     memset(b, 0, sizeof *b);
 }
 
@@ -725,6 +749,22 @@ void sv_stage(int64_t h, int64_t off, const uint8_t* src, int64_t n) {
     barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     V.bs_used = (V.bs_used + n + 255) & ~(int64_t)255;
+}
+
+/* Copies bytes between two buffers, in order with the work recorded around it. */
+void sv_copy(int64_t src, int64_t src_off, int64_t dst, int64_t dst_off, int64_t n) {
+    sv_buffer* a = B(src);
+    sv_buffer* b = B(dst);
+    if (!a || !b || !V.recording || n <= 0 || src_off + n > a->size || dst_off + n > b->size) return;
+    if (dst == g_qc.x) g_qc.valid = 0;
+    barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    VkBufferCopy r = { (VkDeviceSize)src_off, (VkDeviceSize)dst_off, (VkDeviceSize)n };
+    vkCmdCopyBuffer(V.cmd, a->buf, b->buf, 1, &r);
+    barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
 }
 
 void sv_fetch(int64_t h, int64_t off, uint8_t* dst, int64_t n) {

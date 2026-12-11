@@ -98,6 +98,18 @@ struct Model {
     g_epoch: long;
     g_bytes: long;           // VRAM held
     g_kv_type: int;          // pool pages: 1 f16, 8 q8_0
+    // Only recent context in VRAM (g_win > 0): each layer keeps its newest g_win
+    // pages in a ring of pool slots, and older pages [0, g_old) in g_host, system
+    // memory. Before a layer's attention its old pages are copied into one shared
+    // "bounce" area of the pool (slots from g_bounce), so the attention kernels
+    // read every page from VRAM as usual. The page table says where each page is.
+    g_ctx_want: int;         // set before gpu_init: 0 auto, -1 whole context in VRAM, N keep N tokens
+    g_win: int;              // ring pages per layer; 0 = the whole context is in VRAM
+    g_old: int;
+    g_host: long;
+    g_host_pages: int;       // pages per layer g_host has room for
+    g_bounce: int;
+    g_pb: long;              // bytes per pool page
     g_tl_ms: float;          // measured GPU ms per token per layer (for submit sizing)
     kvh: *float32;           // K/V rows fetched back for the CPU cache
     rope_tab: *float32;
@@ -240,6 +252,9 @@ fn cpu_repack(m: *Model) {
 fn release(m: *Model) {
     if (sv_ready() != 0) { sv_shutdown(); }
     m.n_gpu = 0;
+    m.g_win = 0;
+    m.g_old = 0;
+    m.g_host = 0;
     for (l, m.n_layers) {
         let L = &m.layers[l];
         if (st_is_repacked(L.tq) != 0) { st_free_u8(L.wq); }
@@ -397,19 +412,74 @@ struct GpuPlan {
     head: bool;        // output head too
     cap: int;          // tokens per submit
     bytes: long;       // VRAM it takes
+    win: int;          // pages of recent context per layer in VRAM; 0 = all of it
+    host_bytes: long;  // system memory for the older pages (win > 0)
 }
 
 // Plans as many layers on the GPU as fit (at most `want`; -1 = all that fit), each
 // with room for a KV pool of max_ctx positions, leaving reserve_mb free. kv_type
 // 1 keeps the pool at f16, 8 at q8_0 (about half), 0 picks: f16 when the whole
 // model fits that way, q8_0 otherwise.
+//
+// When the whole context does not fit beside every layer, and m.g_ctx_want is 0,
+// only recent context goes in VRAM: the largest window that keeps all layers and
+// the head on the GPU. Chats shorter than the window then run at full speed, and
+// longer ones copy their older pages from system memory each step, instead of
+// every token paying for layers moved to the CPU. m.g_ctx_want > 0 asks for a
+// window of that many tokens; -1 never uses one.
 fn gpu_plan(m: *Model, max_ctx: int, page_size: int, want: int, reserve_mb: int, kv_type: int): Result[GpuPlan] {
     let kvd = m.n_kv * m.head_dim;
-    if (kv_type == 0) {
-        let f = gpu_plan(m, max_ctx, page_size, want, reserve_mb, 1)?;
-        if ((f.layers == m.n_layers && f.head) || kvd % 64 != 0) { return ok(f); }
-        return gpu_plan(m, max_ctx, page_size, want, reserve_mb, 8);
+    let pages = (max_ctx + page_size - 1) / page_size;
+    // a window keeps the context at q8_0: twice the tokens in VRAM, half the bytes to copy
+    let wtype = kv_type;
+    if (wtype == 0) { wtype = 8; }
+    if (wtype == 8 && kvd % 64 != 0) { wtype = 1; }
+    if (m.g_ctx_want > 0 && want != 0) {
+        let full = plan_with(m, max_ctx, page_size, want, reserve_mb, wtype, 0)?;
+        let w = (m.g_ctx_want + page_size - 1) / page_size;
+        let wmin = window_min(full.cap, page_size);
+        if (w < wmin) { w = wmin; }
+        if (w >= pages || sv_unified() != 0) { return ok(full); }
+        return plan_with(m, max_ctx, page_size, want, reserve_mb, wtype, w);
     }
+    let best = GpuPlan {};
+    if (kv_type == 0) {
+        best = plan_with(m, max_ctx, page_size, want, reserve_mb, 1, 0)?;
+        if (!(best.layers == m.n_layers && best.head) && kvd % 64 == 0) {
+            best = plan_with(m, max_ctx, page_size, want, reserve_mb, 8, 0)?;
+        }
+    } else {
+        best = plan_with(m, max_ctx, page_size, want, reserve_mb, kv_type, 0)?;
+    }
+    let all = best.layers == m.n_layers && best.head;
+    if (all || m.g_ctx_want < 0 || want == 0 || (want > 0 && want < m.n_layers) || sv_unified() != 0) { return ok(best); }
+    // the largest window that keeps everything on the GPU
+    let lo = window_min(best.cap, page_size);
+    let hi = pages - 1;
+    if (lo > hi) { return ok(best); }
+    let first = plan_with(m, max_ctx, page_size, want, reserve_mb, wtype, lo)?;
+    if (!(first.layers == m.n_layers && first.head)) { return ok(best); }
+    let found = first;
+    while (lo < hi) {
+        let mid = (lo + hi + 1) / 2;
+        let t = plan_with(m, max_ctx, page_size, want, reserve_mb, wtype, mid)?;
+        if (t.layers == m.n_layers && t.head) { lo = mid; found = t; } else { hi = mid - 1; }
+    }
+    return ok(found);
+}
+
+// The smallest useful window, in pages: a batch's pages plus room to spare, and
+// at least 1024 tokens.
+priv fn window_min(cap: int, page_size: int): int {
+    let w = (cap + page_size - 1) / page_size + 2;
+    let floor = (1024 + page_size - 1) / page_size;
+    if (w < floor) { w = floor; }
+    return w;
+}
+
+// gpu_plan for one KV type and window (0 = the whole context in VRAM).
+priv fn plan_with(m: *Model, max_ctx: int, page_size: int, want: int, reserve_mb: int, kv_type: int, win: int): Result[GpuPlan] {
+    let kvd = m.n_kv * m.head_dim;
     if (kv_type == 8 && kvd % 64 != 0) { kv_type = 1; }
     let p = GpuPlan { kv_type: kv_type };
     if (want == 0) { return ok(p); }
@@ -432,7 +502,8 @@ fn gpu_plan(m: *Model, max_ctx: int, page_size: int, want: int, reserve_mb: int,
     p.cap = cap;
 
     let pages = (max_ctx + page_size - 1) / page_size;
-    let kv_layer: long = (long)pages * sv_kv_page_bytes(kv_type, page_size, (int)kvdim);
+    let pb: long = sv_kv_page_bytes(kv_type, page_size, (int)kvdim);
+    let kv_layer: long = (long)pages * pb;
     let half_rot = (long)(m.n_rot / 2);
     let C = (long)cap;
     let scratch: long = (C * (dim * 2 + qdim * 2 + kvdim * 2 + ffn * 2) + vocab + C * half_rot * 2) * 4;
@@ -440,6 +511,13 @@ fn gpu_plan(m: *Model, max_ctx: int, page_size: int, want: int, reserve_mb: int,
 
     let free: long = sv_vram_free() - (long)reserve_mb * 1048576 - scratch;
     let used: long = 0;
+    if (win > 0 && win < pages) {
+        // each layer's ring of win pages, and one layer's older pages at a time
+        p.win = win;
+        kv_layer = (long)win * pb;
+        used = (long)(pages - win) * pb;
+        scratch += used;
+    }
     while (p.layers < m.n_layers && (want < 0 || p.layers < want)) {
         let need: long = g_layer_bytes(m, p.layers) + kv_layer;
         if (used + need > free) { break; }
@@ -447,6 +525,10 @@ fn gpu_plan(m: *Model, max_ctx: int, page_size: int, want: int, reserve_mb: int,
         p.layers++;
     }
     p.head = p.layers == m.n_layers && used + head <= free;
+    if (p.win > 0) {
+        used -= (long)(pages - p.win) * pb;    // counted in scratch
+        p.host_bytes = (long)p.layers * (long)(pages - p.win) * pb;
+    }
     p.bytes = used + scratch;
     if (p.head) { p.bytes += head; }
     return ok(p);
@@ -470,7 +552,22 @@ fn gpu_init(m: *Model, max_ctx: int, page_size: int, want: int, reserve_mb: int,
     let vocab = (long)m.vocab;
     let pages = (max_ctx + page_size - 1) / page_size;
     m.g_kv_type = p.kv_type;
-    let kv_layer: long = (long)pages * sv_kv_page_bytes(p.kv_type, page_size, (int)kvdim);
+    m.g_pb = sv_kv_page_bytes(p.kv_type, page_size, (int)kvdim);
+    m.g_win = p.win;
+    m.g_old = 0;
+    let kv_layer: long = (long)pages * m.g_pb;
+    let slots: long = (long)n * pages;
+    if (m.g_win > 0) {
+        m.g_bounce = n * m.g_win;
+        m.g_host_pages = pages - m.g_win;
+        slots = (long)n * m.g_win + (long)m.g_host_pages;
+        kv_layer = (long)m.g_win * m.g_pb;
+        m.g_host = sv_alloc_host((long)n * m.g_host_pages * m.g_pb);
+        if (m.g_host == 0) {
+            sv_shutdown();
+            return err(f"cannot allocate {(long)n * m.g_host_pages * m.g_pb / 1048576} MiB of system memory for the older context");
+        }
+    }
     let half_rot = (long)(m.n_rot / 2);
     let C = (long)cap;
 
@@ -488,13 +585,10 @@ fn gpu_init(m: *Model, max_ctx: int, page_size: int, want: int, reserve_mb: int,
     m.g_pages = pages;
     m.g_page = page_size;
     m.g_max_ctx = pages * page_size;
-    m.g_pool = sv_alloc(kv_layer * (long)n);
-    m.g_bytes += kv_layer * (long)n;
-    let tab: *int = st_alloc_i32((long)n * pages);
-    for (i, n * pages) { tab[i] = i; }
+    m.g_pool = sv_alloc(slots * m.g_pb);
+    m.g_bytes += slots * m.g_pb;
     m.g_tab = sv_alloc((long)n * pages * 4);
-    sv_write_i32(m.g_tab, 0, tab, (long)n * pages);
-    st_free_i32(tab);
+    if (m.g_tab != 0) { g_write_tab(m, n); }
     if (m.g_x == 0 || m.g_hb2 == 0 || m.g_rope == 0 || m.g_pool == 0 || m.g_tab == 0) {
         sv_shutdown();
         return err("out of VRAM for buffers");
@@ -538,6 +632,55 @@ fn gpu_init(m: *Model, max_ctx: int, page_size: int, want: int, reserve_mb: int,
     return ok(n);
 }
 
+// Writes the page table: where each layer's pages are in the pool.
+priv fn g_write_tab(m: *Model, n: int): bool {
+    let pages = m.g_pages;
+    let tab: *int = st_alloc_i32((long)n * pages);
+    for (l, n) {
+        for (p, pages) {
+            let slot = l * pages + p;
+            if (m.g_win > 0) {
+                if (p < m.g_old) { slot = m.g_bounce + p; } else { slot = l * m.g_win + p % m.g_win; }
+            }
+            tab[l * pages + p] = slot;
+        }
+    }
+    let r = sv_write_i32(m.g_tab, 0, tab, (long)n * pages);
+    st_free_i32(tab);
+    return r != 0;
+}
+
+// Pool and host offsets of a page of layer l, in bytes.
+priv fn g_ring_off(m: *Model, l: int, p: int): long { return (long)(l * m.g_win + p % m.g_win) * m.g_pb; }
+priv fn g_host_off(m: *Model, l: int, p: int): long { return ((long)l * m.g_host_pages + (long)p) * m.g_pb; }
+
+// Before writing positions up to `last`: the pages that leave the window move to
+// system memory. Returns the previous g_old; the moves are recorded per layer by
+// g_window_layer, in the batch that follows.
+priv fn g_window_advance(m: *Model, last: int): int {
+    let prev = m.g_old;
+    if (m.g_win == 0) { return prev; }
+    let need = last / m.g_page - m.g_win + 1;
+    if (need > m.g_old) {
+        m.g_old = need;
+        g_write_tab(m, m.n_gpu);
+    }
+    return prev;
+}
+
+// Records layer l's part: pages [prev, g_old) from its ring to system memory, then
+// all its older pages into the bounce area, ready for attention.
+priv fn g_window_layer(m: *Model, l: int, prev: int, attend: bool) {
+    if (m.g_win == 0) { return; }
+    for (i, m.g_old - prev) {
+        let p = prev + i;
+        sv_copy(m.g_pool, g_ring_off(m, l, p), m.g_host, g_host_off(m, l, p), m.g_pb);
+    }
+    if (attend && m.g_old > 0) {
+        sv_copy(m.g_host, g_host_off(m, l, 0), m.g_pool, (long)m.g_bounce * m.g_pb, (long)m.g_old * m.g_pb);
+    }
+}
+
 // Brings the VRAM pool up to date with the CPU cache (after a context shift, a
 // truncation or a restored session).
 priv fn gpu_sync(m: *Model, kv: *KvCache): bool {
@@ -550,13 +693,28 @@ priv fn gpu_sync(m: *Model, kv: *KvCache): bool {
         m.g_epoch = kv.epoch;
     }
     if (m.g_n > kv.n) { m.g_n = kv.n; }
+    if (m.g_win > 0 && m.g_n / m.g_page < m.g_old) {
+        // the cache went back to a position whose page had left the window: that
+        // page returns to the ring (its valid part, when partly kept), and the
+        // window restarts there
+        let p = m.g_n / m.g_page;
+        if (m.g_n % m.g_page != 0) {
+            sv_begin();
+            for (l, m.n_gpu) { sv_copy(m.g_host, g_host_off(m, l, p), m.g_pool, g_ring_off(m, l, p), m.g_pb); }
+            if (sv_end() == 0) { return false; }
+        }
+        m.g_old = p;
+        if (!g_write_tab(m, m.n_gpu)) { return false; }
+    }
     let kvdim = (long)m.n_kv * m.head_dim;
     let C = (long)m.g_cap;
     while (m.g_n < kv.n) {
         let c = kv.n - m.g_n;
         if (c > m.g_cap) { c = m.g_cap; }
+        let prev = g_window_advance(m, m.g_n + c - 1);
         sv_begin();
         for (l, m.n_gpu) {
+            g_window_layer(m, l, prev, false);
             let pk: *float32 = m.kvh + (long)(2 * l) * C * kvdim;
             let pv: *float32 = pk + C * kvdim;
             for (t, c) {
@@ -586,6 +744,7 @@ priv fn g_learn(m: *Model, layers: int, n: int) {
 // follow) or m.logits filled and the CPU cache written.
 priv fn gpu_layers(m: *Model, kv: *KvCache, n: int, pos0: int, want_logits: bool): bool {
     if (!gpu_sync(m, kv)) { return false; }
+    let old_prev = g_window_advance(m, pos0 + n - 1);
     let dim = (long)m.dim;
     let qdim = (long)m.n_heads * m.head_dim;
     let kvdim = (long)m.n_kv * m.head_dim;
@@ -621,6 +780,7 @@ priv fn gpu_layers(m: *Model, kv: *KvCache, n: int, pos0: int, want_logits: bool
         }
         let G = &m.g[l];
         let tab_off = l * m.g_pages;
+        g_window_layer(m, l, old_prev, true);
         sv_rmsnorm(m.g_x, 0, G.attn_norm, 0, m.g_xb, 0, m.dim, n, eps);
         sv_matmul(G.wq, qdim, dim, m.g_xb, 0, m.g_q, 0, n, 0);
         sv_matmul(G.wk, kvdim, dim, m.g_xb, 0, m.g_k, 0, n, 0);

@@ -18,6 +18,7 @@ The GPU holds a copy of the active context, at f16, or at q8_0 when VRAM is tigh
 - **Any Vulkan GPU** (NVIDIA, AMD, Intel; discrete or integrated). Vulkan loads at run time, so the same binary falls back to the CPU on machines without it.
 - **Full offload where others split.** Strata allocates only what it uses, so a 7B Q4_K_M model fits entirely on a 6 GB card. On the same card at the same context, Ollama keeps 16% of the model on the CPU.
 - **Low-VRAM cards:** as many layers as fit go on the GPU and the rest run on the CPU. `--gpu-kv auto` stores the GPU copy of the context at q8_0 when f16 would push layers off the card.
+- **Long contexts without giving up layers:** when the whole context would still push layers (or the output head) off the GPU, Strata keeps only the newest part of it in VRAM and the older pages in RAM, copied in as each step needs them. Every layer stays on the GPU, chats shorter than the window run at full speed, and only long ones pay for the copies. On the 6 GB test card at `--ctx 32768`, that keeps the newest 23k tokens and the output head in VRAM instead of moving the head to the CPU.
 - **Sessions:** `strata chat <model> --session work` saves the conversation and its KV cache after every answer and maps them back in on the next run.
 - **Long chats keep their start:** when the context fills, Strata drops whole pages from the middle. The first exchange, including the system prompt, always stays.
 - **CPU path:** AVX2/FMA kernels for every common GGUF quant (Q4_0…Q8_0, Q2_K…Q6_K, F16, BF16), with a thread pool. Q4_K weights of the layers on the CPU are repacked at load, 8 rows interleaved, which speeds up prompts by about 1.4–2×.
@@ -47,6 +48,7 @@ Common options:
 | `--template chatml\|llama3\|llama2\|mistral\|phi3\|raw`, `--raw` | chat format |
 | `-ngl N` | GPU layers (-1 all that fit, 0 CPU only); `--cpu` |
 | `--gpu-kv auto\|f16\|q8_0` | precision of the context copy in VRAM |
+| `--gpu-ctx auto\|all\|N` | context kept in VRAM: `auto` keeps only the newest part there when all of it doesn't fit beside the model, `all` never splits it, `N` keeps the newest N tokens |
 | `--kv-hot`, `--kv-cold`, `--hot-window` | the RAM tiers (f16 / q8_0 / 512) |
 | `--vram-reserve MB` | VRAM left for the desktop (256) |
 | `-v` | speed and memory after each answer |
@@ -209,6 +211,7 @@ gen_test <model.gguf> <prompt|@file> <n> [batch] [top]           # STRATA_NGL, S
 - Prompts use a tiled matmul with 128×128 tiles. Where the GPU has hardware 8-bit dot products (`VK_KHR_shader_integer_dot_product`, e.g. NVIDIA since Pascal, recent AMD and Intel), activations are first quantized to int8 per 32 values. Weights are unpacked to int8 in shared memory, and each thread multiplies 8 rows × 8 tokens with 4-way dot products. On a GTX 1660 SUPER that is 1.7–2.6× faster than the float kernel, which remains the fallback.
 - Attention for generation follows the flash-decoding pattern. A workgroup handles one KV head and every query head that shares it (GQA), so each K/V row is read once. When the context is long and there are few queries, it is split across workgroups and the partial results are merged.
 - Attention for prompt batches uses a tiled kernel: 64 query rows and 32 positions per step, scores and outputs computed like small matrix products from shared memory, and an online softmax.
+- When only recent context fits in VRAM, each layer keeps its newest pages in a ring of VRAM slots, and pages that leave the window are copied (GPU to RAM, by DMA) into a pinned system-memory pool. Before a layer's attention, its older pages are copied back into one bounce area shared by all layers, so the attention kernels still read everything from VRAM through the page table. The cost is PCIe bandwidth: with 2,000 tokens of a 7B model's context in RAM, generation went from 27.9 to 23.6 tok/s on the test machine, and prompt speed did not change. Output is the same token for token, including across context shifts and rewinds.
 - The CPU cache remains the source of truth. Each batch's new K/V rows are read back (about 114 KB per token for this model) and written into the CPU tiers. That is what makes sessions, compaction and context shift work no matter where the model runs.
 
 ## Limitations
