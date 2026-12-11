@@ -25,6 +25,10 @@ let const PAGE_CHARS: int = 6000;     // bytes of page text from fetch_url
 let const RUN_TIMEOUT_MS: int = 30000;
 let const RUN_MAX_OUT: int = 16000;
 
+// Runs a Python file the way a notebook cell runs: when the last line is a bare
+// expression, its value is printed (models often end with fibonacci(30) and no print).
+let const PY_RUNNER: string = "import ast, sys\np = sys.argv[1]\nsys.argv = [p]\nsrc = open(p, encoding=\"utf-8\").read()\ng = {\"__name__\": \"__main__\", \"__file__\": p}\nt = ast.parse(src, p)\nlast = None\nif t.body and isinstance(t.body[-1], ast.Expr):\n    last = ast.Expression(t.body.pop().value)\nexec(compile(t, p, \"exec\"), g)\nif last is not None:\n    v = eval(compile(last, p, \"eval\"), g)\n    if v is not None:\n        print(repr(v))\n";
+
 struct ToolCfg {
     calc: bool;
     clock: bool;
@@ -746,11 +750,14 @@ priv fn run_code_once(c: *ToolCfg, lang0: string, code: string, ask: bool): stri
     if (ext == ".ps1") { src = "\xEF\xBB\xBF" + code; }   // a BOM, so PowerShell 5 reads it as UTF-8
     if (file.write(path, src) == 0) { return "error: cannot write " + path; }
     let cmd = "";
+    let runner = "";
     if (lang == "python") {
         let exe = python_exe();
         if (exe == "") { file.remove(path); return "error: Python is not installed (python, python3 and py were not found)"; }
         os.setenv("PYTHONIOENCODING", "utf-8");
-        cmd = quote(exe) + " " + quote(path);
+        runner = path.substring(0, len(path) - 3) + "_run.py";
+        if (file.write(runner, PY_RUNNER) == 0) { file.remove(path); return "error: cannot write " + runner; }
+        cmd = quote(exe) + " " + quote(runner) + " " + quote(path);
     } else if (windows()) {
         cmd = "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File " + quote(path);
     } else {
@@ -761,6 +768,7 @@ priv fn run_code_once(c: *ToolCfg, lang0: string, code: string, ask: bool): stri
     let out: string = st_run(cmd, cwd, RUN_TIMEOUT_MS, RUN_MAX_OUT);
     let code_n = st_run_exit();
     file.remove(path);
+    if (runner != "") { file.remove(runner); }
     let res = out.replace("\r\n", "\n");
     while (res.ends_with("\n")) { res = res.substring(0, len(res) - 1); }
     if (len(out) >= RUN_MAX_OUT) { res += f"\n[output cut at {RUN_MAX_OUT} bytes]"; }
