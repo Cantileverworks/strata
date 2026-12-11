@@ -85,8 +85,9 @@ Strata can run tools itself while a model answers. The model calls one, Strata r
 |---|---|---|
 | `calculate` | exact arithmetic: `+ - * / % ^`, `n!`, sqrt, log, trig, min/max, pi, e | yes |
 | `get_time` | the local date, time, weekday and time zone | yes |
-| `list_files`, `read_file` | list a folder and read text files, read-only, inside the shared folder (long files in 6 KB parts) | yes |
+| `list_files`, `read_file` | list a folder and read text files, read-only, inside the shared folder | yes |
 | `fetch_url` | fetch a web page over http or https and return its text | no: `--tools all` or `--tools calc,time,files,web` |
+| `read_part`, `search_page` | read one part of a long page or file, or find the parts that mention some words (see below) | with files or web |
 | `run_code` | run Python or a shell script (PowerShell on Windows, sh elsewhere) and return what it prints; stopped after 30 s | no: `--tools all` or `--tools ...,code` |
 
 ```
@@ -101,6 +102,31 @@ strata serve --tools calc,time,web                    # for the browser chat and
     442980780
 The result is **442,980,780**.
 ```
+
+### Long pages and files
+
+A whole web page or source file rarely fits in a small context. Strata keeps it whole anyway. It tokenizes the text once with the model's own tokenizer and cuts it into parts of about a fifth of `--ctx` (819 tokens at 4096). Cuts fall at line breaks, or else where a word starts. The parts are saved as token ids in a binary file in the temp folder:
+
+```
+"STPG"  u32 version  u32 parts  u32 tokens  u32 bounds[parts + 1]  u32 ids[tokens]
+```
+
+The model gets part 1 and a one-line outline of every part, under a page id such as `p1`. Then it can:
+
+- call `search_page("p1", "license")` to find the parts that mention something, with a snippet from each;
+- call `read_part("p1", 10)` to get part 10, read straight from the stored tokens. Nothing is fetched, read from disk or tokenized again.
+
+The same page fetched again, unchanged, keeps its id.
+
+```
+Q: Fetch https://github.com/Cantileverworks/strata and search it for the license.
+  tool fetch_url    {"url": "https://github.com/Cantileverworks/strata"}   page p1, 11 parts
+  tool search_page  {"page": "p1", "words": "License"}
+  tool read_part    {"page": "p1", "part": 10}
+A: ... the Cantilever License 1.0 ...                                   2410 prompt tokens of 4096
+```
+
+A part's attention cache can't be reused at a different place in the conversation, because each token attends to everything before it. So only the parts the model reads go through it, never the whole page. Once the conversation fills two thirds of the context, further tool calls are refused, so the results already in and the answer still fit.
 
 What each tool may reach:
 

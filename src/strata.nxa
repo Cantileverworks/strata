@@ -474,6 +474,7 @@ fn save_session(e: *Engine, name: string, system: string, keep: int, msgs: []Mes
 fn cmd_chat(o: *Opts): Result[void] {
     let tc = tools.parse(o.tools, o.tools_dir)?;
     tc.confirm = true;   // code runs only after a yes
+    tools.fit_context(&tc, o.ctx);
     let e = load_engine(o)?;
     io.eprintln(term.dim(f"{e.m.name} on {device_line(&e)} | format {e.tp.name} | loaded in {e.load_ms:.0} ms"));
     let tools_on = tools.any(&tc) && e.tp.format != chat.RAW;
@@ -626,11 +627,12 @@ fn cmd_chat(o: *Opts): Result[void] {
                     let key = tools.call_key(tn, f.get("arguments"));
                     let res = "";
                     if (rounds >= MAX_TOOL_ROUNDS) { res = tools.NO_MORE; }
+                    else if (e.kv.n > e.kv.cfg.max_ctx * 2 / 3) { res = tools.NO_ROOM; }
                     else if (made.contains(key)) { res = tools.REPEATED; }
                     else {
                         made.push(key);
                         io.println(term.color("  > " + tn + " " + json.stringify(f.get("arguments")), "cyan"));
-                        res = tools.run(&tc, tn, f.get("arguments"));
+                        res = tools.run(&tc, &e.tk, tn, f.get("arguments"));
                         io.println(term.dim(preview(res)));
                     }
                     if (resp != "") { resp += "\n"; }
@@ -642,7 +644,7 @@ fn cmd_chat(o: *Opts): Result[void] {
                     io.println(term.dim("the tool results do not fit the context (--ctx)"));
                     break;
                 }
-                if (rounds >= MAX_TOOL_ROUNDS) { last = true; }
+                if (rounds >= MAX_TOOL_ROUNDS || e.kv.n > e.kv.cfg.max_ctx * 2 / 3) { last = true; }
                 reply = generate_tools(&e, &s, o.n_predict, &st);
                 rounds++;
             }
@@ -1815,7 +1817,10 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
         rp_calls = theirs;
         // the client's own calls go back to it; so does a reply cut short
         if (mine.len() == 0 || theirs.len() > 0 || o1.reason != "stop" || last) { break; }
-        let limit = round >= MAX_TOOL_ROUNDS;
+        // no more tools once the conversation fills two thirds of the context:
+        // the rest is room for the results already in and the answer
+        let full = o1.prompt_total + o1.gen_n > e.kv.cfg.max_ctx * 2 / 3;
+        let limit = round >= MAX_TOOL_ROUNDS || full;
         let am = json.object();
         am.set("role", json.string("assistant"));
         am.set("content", json.string(rp_content));
@@ -1826,13 +1831,14 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
             let tn = f.get("name").as_string();
             let key = tools.call_key(tn, f.get("arguments"));
             let res = "";
-            if (limit) { res = tools.NO_MORE; }
+            if (full) { res = tools.NO_ROOM; }
+            else if (limit) { res = tools.NO_MORE; }
             else if (made.contains(key)) { res = tools.REPEATED; }
             let ran = res == "";
             if (ran) {
                 made.push(key);
                 let t1: float = st_now_ms();
-                res = tools.run(&srv.tc, tn, f.get("arguments"));
+                res = tools.run(&srv.tc, &e.tk, tn, f.get("arguments"));
                 let tms: float = st_now_ms() - t1;
                 let targs = json.stringify(f.get("arguments"));
                 io.eprintln(term.dim(f"  tool {tn}({targs}): {len(res)} bytes in {tms:.0} ms"));
@@ -2151,6 +2157,7 @@ fn cmd_serve(o: *Opts): Result[void] {
         }
     }
     srv.tc = tools.parse(o.tools, o.tools_dir)?;
+    tools.fit_context(&srv.tc, o.ctx);
     if (o.model != "") { ensure_model(&srv, o.model)?; }
     let lr = http.localhost(o.port);
     if (!lr.ok()) {

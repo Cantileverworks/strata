@@ -1,5 +1,6 @@
 // Checks the built-in tools without a model: strata's calculate, files, clock,
-// web and code tools. Build: NexaC tests/tools_test.nxa -o tests/tools_test.exe
+// web and code tools, and the page store (it needs the qwen2.5-coder:7b
+// tokenizer, from the Ollama blob, or a gguf given as the argument). Build: NexaC tests/tools_test.nxa -o tests/tools_test.exe
 #include <std/io>
 #include <std/file>
 #include <std/os>
@@ -46,19 +47,56 @@ fn main(args: []string): int {
     let cr = tools.parse("all", "src");
     if (!cr.ok()) { io.println("FAIL parse: " + cr.error()); return 1; }
     let c = cr.value();
+    let gpath = "D:/AI/ollama/models/blobs/sha256-60e05f2100071479f596b964f89f510f057ce397ea22f2833a0cfe029bfc2463";
+    if (os.path_sep() == "/") { gpath = "/mnt/d/AI/ollama/models/blobs/sha256-60e05f2100071479f596b964f89f510f057ce397ea22f2833a0cfe029bfc2463"; }
+    if (len(args) > 1) { gpath = args[1]; }
+    let gr = gguf.open(gpath);
+    if (!gr.ok()) { io.println("FAIL gguf: " + gr.error()); return 1; }
+    let gg = gr.value();
+    let tkr = tokenizer.load(&gg);
+    if (!tkr.ok()) { io.println("FAIL tokenizer: " + tkr.error()); return 1; }
+    let tk = tkr.value();
+    tools.fit_context(&c, 4096);   // parts of 819 tokens
     has("summary", tools.summary(&c), "run_code");
-    if (tools.defs(&c).len() != 6) { io.println("FAIL defs count"); fails++; }
+    if (tools.defs(&c).len() != 8) { io.println("FAIL defs count"); fails++; }
     has("list", tools.list_files(&c, "."), "tools.nxa");
     has("list sub", tools.list_files(&c, "native"), "strata_native.c");
-    has("read", tools.read_file(&c, "chat.nxa", 0), "Chat prompt formats");
-    has("read more", tools.read_file(&c, "strata.nxa", 0), "call read_file with offset 6000");
-    has("read offset", tools.read_file(&c, "strata.nxa", 6000), "from byte 6000");
+    // a long file: stored, in parts of whole lines
+    let big = tools.read_file(&c, &tk, "strata.nxa");
+    has("stored", big, "stored as page p1");
+    has("outline", big, "[Outline of page p1:");
+    has("part 1 text", big, "Part 1 of ");
+    let p2 = tools.read_part(&c, &tk, "p1", 2);
+    has("part 2", p2, "Page p1 (strata.nxa), part 2 of ");
+    has("part 2 next", p2, "[part 3 comes next: ");
+    has("by source", tools.read_part(&c, &tk, "strata.nxa", 3), "part 3 of ");
+    has("bad part", tools.read_part(&c, &tk, "p1", 999), "has parts 1 to ");
+    has("bad page", tools.read_part(&c, &tk, "p9", 1), "there are p1 (strata.nxa)");
+    // the parts, put back together, are the file exactly
+    let whole = file.read("src/strata.nxa").replace("\r\n", "\n");
+    let joined = "";
+    let k = 1;
+    let more = true;
+    while (more && k < 500) {
+        let t = tools.read_part(&c, &tk, "p1", k);
+        let at = t.index_of(":\n\n", 0) + 3;
+        let e1 = t.last_index_of("\n\n[");
+        joined += t.substring(at, e1 - at);
+        more = !t.ends_with("[end of the page]");
+        k++;
+    }
+    if (joined != whole) { io.println(f"FAIL parts rejoin: {len(joined)} vs {len(whole)} bytes"); fails++; }
+    io.println(f"strata.nxa: {k - 1} parts");
+    has("search", tools.search_page(&c, &tk, "p1", "MAX_TOOL_ROUNDS"), "part ");
+    has("search none", tools.search_page(&c, &tk, "p1", "zzqqxx"), "no part of page p1");
+    has("same file again", tools.read_file(&c, &tk, "strata.nxa"), "page p1 ");
+    has("read", tools.read_file(&c, &tk, "tools.nxa"), "Built-in tools");
     let win = os.path_sep() == "\\";
-    has("escape", tools.read_file(&c, "../nexapkg.json", 0), "outside the shared folder");
-    if (win) { has("escape abs", tools.read_file(&c, "C:/Windows/win.ini", 0), "outside the shared folder"); }
-    else { has("escape abs", tools.read_file(&c, "/etc/hostname", 0), "outside the shared folder"); }
-    has("missing", tools.read_file(&c, "nope.txt", 0), "no such file");
-    has("binary", tools.read_file(&c, "native/vk_shaders.inc", 0), "");
+    has("escape", tools.read_file(&c, &tk, "../nexapkg.json"), "outside the shared folder");
+    if (win) { has("escape abs", tools.read_file(&c, &tk, "C:/Windows/win.ini"), "outside the shared folder"); }
+    else { has("escape abs", tools.read_file(&c, &tk, "/etc/hostname"), "outside the shared folder"); }
+    has("missing", tools.read_file(&c, &tk, "nope.txt"), "no such file");
+    has("binary", tools.read_file(&c, &tk, "native/vk_shaders.inc"), "");
     has("not dir", tools.list_files(&c, "chat.nxa"), "is a file");
     if (!tools.parse("calc,bogus", "").ok() == false) { io.println("FAIL bogus tool accepted"); fails++; }
     let none: ToolCfg = tools.parse("none", "").value();
@@ -66,10 +104,16 @@ fn main(args: []string): int {
     let dc: ToolCfg = tools.parse("default", "").value();
     check("default", tools.summary(&dc).substring(0, 42), "calculate, get_time, list_files, read_file");
 
-    has("local blocked", tools.fetch_url("http://127.0.0.1:11434/api/tags"), "not fetched");
-    has("lan blocked", tools.fetch_url("http://192.168.1.1/"), "not fetched");
-    has("scheme", tools.fetch_url("file:///C:/Windows/win.ini"), "only http");
-    let page = tools.fetch_url("https://example.com/");
+    has("local blocked", tools.fetch_url(&c, &tk, "http://127.0.0.1:11434/api/tags"), "not fetched");
+    has("lan blocked", tools.fetch_url(&c, &tk, "http://192.168.1.1/"), "not fetched");
+    has("scheme", tools.fetch_url(&c, &tk, "file:///C:/Windows/win.ini"), "only http");
+    let page = tools.fetch_url(&c, &tk, "https://example.com/");
+    let gh = tools.fetch_url(&c, &tk, "https://github.com/Cantileverworks/strata");
+    has("long page stored", gh, "stored as page p");
+    has("long page search", tools.search_page(&c, &tk, "https://github.com/Cantileverworks/strata", "license"), "part ");
+    let gh2 = tools.fetch_url(&c, &tk, "https://github.com/Cantileverworks/strata");
+    check("refetch keeps id", gh2.substring(0, 300), gh.substring(0, 300));
+    io.println("github: " + gh.replace("\n", " | ").substring(0, 300));
     has("fetch", page, "Example Domain");
     io.println("fetch: " + page.replace("\n", " | ").substring(0, 200));
     check("html", tools.html_text("<html><head><title>t</title><script>x=1</script></head><body><h1>Hi &amp; bye</h1><p>a<br>b &#233; &#x263A;</p><ul><li>one</li><li>two</li></ul></body></html>"), "Hi & bye\n\na\nb \xC3\xA9 \xE2\x98\xBA\n\n- one\n- two");

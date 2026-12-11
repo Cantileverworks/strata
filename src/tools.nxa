@@ -4,8 +4,9 @@
 //
 //   calc   calculate(expression)
 //   time   get_time()
-//   files  list_files(path), read_file(path, offset)   read-only, inside the shared folders
+//   files  list_files(path), read_file(path)           read-only, inside the shared folders
 //   web    fetch_url(url)                              http/https, the page as text
+//   files or web: read_part(page, part), search_page(page, words)   long pages, stored in parts
 //   code   run_code(language, code)                    Python or the shell; killed after 30 s
 //
 // The terminal chat and the browser chat use them; API requests opt in with
@@ -19,9 +20,8 @@
 #include <std/math>
 #include <std/network>
 #include "native/strata_native.h"
+#include "tokenizer.nxa"
 
-let const READ_CHUNK: int = 6000;     // bytes of a file per read_file call
-let const PAGE_CHARS: int = 6000;     // bytes of page text from fetch_url
 let const RUN_TIMEOUT_MS: int = 30000;
 let const RUN_MAX_OUT: int = 16000;
 
@@ -37,6 +37,16 @@ struct ToolCfg {
     code: bool;
     roots: []string;     // folders the file tools may read (canonical paths)
     confirm: bool;       // ask before running code (the terminal chat)
+    part_tokens: int = 800;   // a stored page's part (fit_context sets it)
+}
+
+// Sizes the parts of long pages to the context: about a fifth of it each, so a
+// few of them fit beside the conversation.
+fn fit_context(c: *ToolCfg, ctx_tokens: int) {
+    let t = ctx_tokens / 5;
+    if (t < 256) { t = 256; }
+    if (t > 3000) { t = 3000; }
+    c.part_tokens = t;
 }
 
 // --tools LIST (default, all, none, or names: calc,time,files,web,code) and
@@ -76,6 +86,7 @@ fn names(c: *ToolCfg): []string {
     if (c.clock) { n.push("get_time"); }
     if (c.files) { n.push("list_files"); n.push("read_file"); }
     if (c.web) { n.push("fetch_url"); }
+    if (c.files || c.web) { n.push("read_part"); n.push("search_page"); }
     if (c.code) { n.push("run_code"); }
     return n;
 }
@@ -123,12 +134,18 @@ fn defs(c: *ToolCfg): Json {
     if (c.files) {
         a.push(def("list_files", "List the files and folders in the folder the user has shared, or in a folder inside it.",
             "{\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"a folder relative to the shared folder; . for the top\"}}}"));
-        a.push(def("read_file", "Read a text file from the shared folder. Long files come in parts: call again with the offset it gives to read on.",
-            "{\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"a file relative to the shared folder\"}, \"offset\": {\"type\": \"integer\", \"description\": \"byte to start at (0 by default)\"}}, \"required\": [\"path\"]}"));
+        a.push(def("read_file", "Read a text file from the shared folder. A long file is stored as a page in parts: you get the first part and an outline, and read_part gives the others.",
+            "{\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"a file relative to the shared folder\"}}, \"required\": [\"path\"]}"));
     }
     if (c.web) {
-        a.push(def("fetch_url", "Fetch a web page (http or https) and return its text.",
+        a.push(def("fetch_url", "Fetch a web page (http or https) and return its text. A long page is stored whole, in parts: you get the first part and an outline, and read_part gives the others.",
             "{\"type\": \"object\", \"properties\": {\"url\": {\"type\": \"string\"}}, \"required\": [\"url\"]}"));
+    }
+    if (c.files || c.web) {
+        a.push(def("read_part", "Read one part of a long page or file that fetch_url or read_file stored (they give its page id, such as p1, and an outline).",
+            "{\"type\": \"object\", \"properties\": {\"page\": {\"type\": \"string\", \"description\": \"the page id, such as p1\"}, \"part\": {\"type\": \"integer\", \"description\": \"the part number, from 1\"}}, \"required\": [\"page\", \"part\"]}"));
+        a.push(def("search_page", "Find which parts of a stored page mention some words, with a snippet from each.",
+            "{\"type\": \"object\", \"properties\": {\"page\": {\"type\": \"string\", \"description\": \"the page id, such as p1\"}, \"words\": {\"type\": \"string\"}}, \"required\": [\"page\", \"words\"]}"));
     }
     if (c.code) {
         a.push(def("run_code", "Run a short program and return what it prints. python is Python 3; shell is PowerShell on Windows and sh elsewhere. It runs in the shared folder and is stopped after 30 seconds.",
@@ -145,6 +162,7 @@ fn hint(names: []string): string {
     if (names.contains("calculate")) { s += " Use calculate for arithmetic rather than working it out yourself."; }
     if (names.contains("get_time")) { s += " Use get_time for today's date or the time."; }
     if (names.contains("read_file")) { s += " list_files and read_file read the user's shared folder."; }
+    if (names.contains("read_part")) { s += " A long page or file is stored in parts: find what you need with search_page and read it with read_part, rather than fetching or reading it again."; }
     if (names.contains("run_code")) { s += " run_code runs code you write and gives you its output."; }
     return s;
 }
@@ -153,23 +171,25 @@ fn hint(names: []string): string {
 // what calls get once the answer has used its tool rounds.
 let const REPEATED: string = "Not run again: this exact call was already made, and its result is above. Answer the user now with what you have.";
 let const NO_MORE: string = "Not run: the tool limit for one answer is reached. Answer the user now with what you have, without calling tools.";
+let const NO_ROOM: string = "Not run: the conversation is nearly as long as the context allows, so there is no room for more tool results. Answer the user now with what you have, without calling tools.";
 
 // A call's identity, to notice the same call made twice.
 fn call_key(name: string, args: Json): string { return name + " " + json.stringify(args); }
 
 // Runs one call. The result is text for the model; failures start with "error:".
-fn run(c: *ToolCfg, name: string, args: Json): string {
+fn run(c: *ToolCfg, tk: *Tokenizer, name: string, args: Json): string {
     if (!has(c, name)) { return "error: there is no tool called " + name; }
     if (name == "calculate") { return calculate(arg(args, "expression")); }
     if (name == "get_time") { return now_text(); }
     if (name == "list_files") { return list_files(c, arg(args, "path")); }
-    if (name == "read_file") {
-        let off = 0;
-        if (args.get("offset").is_number()) { off = args.get("offset").as_int(); }
-        else if (args.get("offset").is_string()) { off = io.to_int(args.get("offset").as_string()); }
-        return read_file(c, arg(args, "path"), off);
+    if (name == "read_file") { return read_file(c, tk, arg(args, "path")); }
+    if (name == "fetch_url") { return fetch_url(c, tk, arg(args, "url")); }
+    if (name == "read_part") { return read_part(c, tk, arg(args, "page"), io.to_int(arg(args, "part"))); }
+    if (name == "search_page") {
+        let q = arg(args, "words");
+        if (q == "") { q = arg(args, "query"); }
+        return search_page(c, tk, arg(args, "page"), q);
     }
-    if (name == "fetch_url") { return fetch_url(arg(args, "url")); }
     if (name == "run_code") { return run_code(c, arg(args, "language"), arg(args, "code")); }
     return "error: there is no tool called " + name;
 }
@@ -478,7 +498,7 @@ priv fn utf8_cut(s: string, from: int, want: int): int {
     return end;
 }
 
-fn read_file(c: *ToolCfg, path: string, offset: int): string {
+fn read_file(c: *ToolCfg, tk: *Tokenizer, path: string): string {
     if (path.trim() == "") { return "error: no path"; }
     let r = resolve(c, path);
     if (!r.ok()) { return "error: " + r.error(); }
@@ -492,19 +512,9 @@ fn read_file(c: *ToolCfg, path: string, offset: int): string {
     for (i, probe) {
         if ((int)data[i] == 0) { return f"error: {path} is a binary file ({size_text(size)}), not text"; }
     }
-    let from = offset;
-    if (from < 0) { from = 0; }
-    if (from >= len(data) && len(data) > 0) { return f"error: offset {from} is past the end ({len(data)} bytes)"; }
-    // start on a character boundary
-    while (from < len(data) && ((int)data[from] & 0xC0) == 0x80) { from++; }
-    let end = utf8_cut(data, from, READ_CHUNK);
-    let out = "";
-    if (from > 0) { out += f"[{shown(c, p)}, from byte {from} of {len(data)}]\n"; }
-    out += data.substring(from, end - from);
-    if (end < len(data)) {
-        out += f"\n[{len(data) - end} more bytes: call read_file with offset {end} to read on]";
-    }
-    return out;
+    let i = store(c, tk, shown(c, p), "", data.replace("\r\n", "\n"), file.modified(p));
+    if (i < 0) { return data; }
+    return page_intro(tk, i);
 }
 
 // ---- fetch_url ----
@@ -649,7 +659,7 @@ priv fn page_title(html: string): string {
     return html_text(html.substring(b + 1, e - b - 1)).trim();
 }
 
-fn fetch_url(url0: string): string {
+fn fetch_url(c: *ToolCfg, tk: *Tokenizer, url0: string): string {
     let url = url0.trim();
     let low = url.lower();
     if (!low.starts_with("http://") && !low.starts_with("https://")) { return "error: only http:// and https:// addresses can be fetched"; }
@@ -687,13 +697,286 @@ fn fetch_url(url0: string): string {
     } else {
         return f"error: {url} is {ctype} ({size_text(len(body))}), not text";
     }
+    // pages are fetched anew each time (they change); an unchanged one keeps its id
+    let i = store(c, tk, url, title, text, text_hash(text));
+    if (i >= 0) { return page_intro(tk, i); }
     let out = "URL: " + url + "\n";
     if (title != "") { out += "Title: " + title + "\n"; }
-    out += "\n";
-    let end = utf8_cut(text, 0, PAGE_CHARS);
-    out += text.substring(0, end);
-    if (end < len(text)) { out += f"\n[the page goes on: {len(text) - end} more characters not shown]"; }
+    return out + "\n" + text;
+}
+
+// ---- the page store ----
+//
+// A long page or file is kept whole. It is tokenized once with the model's own
+// tokenizer, cut into parts that fit the context (at line breaks, or else where
+// a word starts), and saved as token ids in a binary file:
+//
+//   "STPG"  u32 version (1)  u32 parts  u32 tokens  u32 bounds[parts + 1]  u32 ids[tokens]
+//
+// The model is shown the first part and an outline of the rest. read_part gives
+// it any other part, decoded from exactly the tokens it was cut into, and
+// search_page tells it which parts mention something. Only the parts it reads
+// take up its context.
+
+struct StoredPage {
+    id: string;          // p1, p2, ...
+    source: string;      // the URL, or the file as the model named it
+    title: string;
+    path: string;        // the binary file
+    bounds: []int;       // token where each part starts, then the total
+    heads: []string;     // each part's first line, for the outline
+    stamp: long;         // the file's modified time (files), to notice changes
+}
+
+let g_pages: []StoredPage;
+let g_page_seq: int = 0;
+
+priv fn pages_dir(): string {
+    let d = file.join(os.tempdir(), "strata_pages");
+    if (file.isdir(d) == 0) {
+        file.mkdir(d);
+    } else if (g_page_seq == 0) {
+        // stores left by earlier runs: a day old or more
+        let now = time.unix();
+        for (n in file.list(d)) {
+            let p = file.join(d, n);
+            if (n.ends_with(".stpg") && now - file.modified(p) > 86400) { file.remove(p); }
+        }
+    }
+    return d;
+}
+
+priv fn u32(v: int): string {
+    let s = "";
+    s += (char)(v & 255);
+    s += (char)((v >> 8) & 255);
+    s += (char)((v >> 16) & 255);
+    s += (char)((v >> 24) & 255);
+    return s;
+}
+
+priv fn get_u32(d: string, at: int): int {
+    return ((int)d[at] & 255) | (((int)d[at + 1] & 255) << 8) | (((int)d[at + 2] & 255) << 16) | (((int)d[at + 3] & 255) << 24);
+}
+
+// Where to cut tokens into parts of at most `want`: after a line break in the
+// second half of the part if there is one, else before a token that starts a
+// word, so no word or character is split.
+priv fn cut_parts(tk: *Tokenizer, toks: []int, want: int): []int {
+    let bounds: []int;
+    bounds.push(0);
+    let start = 0;
+    let n = len(toks);
+    while (n - start > want) {
+        let cut = -1;
+        let k = start + want;
+        while (k > start + want / 2 && cut < 0) {
+            if (tokenizer.token_bytes(tk, toks[k - 1]).contains("\n")) { cut = k; }
+            k--;
+        }
+        k = start + want;
+        while (k > start + want / 2 && cut < 0) {
+            let b = tokenizer.token_bytes(tk, toks[k]);
+            if (len(b) > 0 && (b[0] == ' ' || b[0] == '\t')) { cut = k; }
+            k--;
+        }
+        if (cut < 0) { cut = start + want; }
+        bounds.push(cut);
+        start = cut;
+    }
+    bounds.push(n);
+    return bounds;
+}
+
+// Text decoded from tokens, without a character cut at either end.
+priv fn decode_clean(tk: *Tokenizer, ids: []int): string {
+    let s = tokenizer.decode(tk, ids);
+    let a = 0;
+    while (a < len(s) && ((int)s[a] & 0xC0) == 0x80) { a++; }
+    let e = tokenizer.utf8_complete_len(s);
+    if (e < a) { return ""; }
+    return s.substring(a, e - a);
+}
+
+priv fn first_line(s: string): string {
+    for (l in s.split("\n")) {
+        let t = l.trim();
+        if (t != "") {
+            if (len(t) > 70) { return t.substring(0, utf8_cut(t, 0, 67)) + "..."; }
+            return t;
+        }
+    }
+    return "";
+}
+
+// The tokens of part k (0-based), read from the page's binary file.
+priv fn part_ids(p: *StoredPage, k: int): Result[[]int] {
+    let d = file.read(p.path);
+    if (len(d) < 16 || d.substring(0, 4) != "STPG") { return err("the stored page is gone (" + p.path + ")"); }
+    let parts = get_u32(d, 8);
+    let base = 16 + (parts + 1) * 4;
+    let a = get_u32(d, 16 + k * 4);
+    let b = get_u32(d, 16 + (k + 1) * 4);
+    if (base + b * 4 > len(d)) { return err("the stored page is damaged"); }
+    let ids: []int;
+    for (i, b - a) { ids.push(get_u32(d, base + (a + i) * 4)); }
+    return ok(ids);
+}
+
+// Keeps a text as a stored page. -1 when it fits in one part (it is then given whole).
+priv fn store(c: *ToolCfg, tk: *Tokenizer, source: string, title: string, text: string, stamp: long): int {
+    // the same source again, unchanged: the stored page as it is
+    for (i, len(g_pages)) {
+        if (g_pages[i].source == source && g_pages[i].stamp == stamp && file.isfile(g_pages[i].path) == 1) { return i; }
+    }
+    let toks = tokenizer.encode(tk, text, false);   // no special tokens: page text stays text
+    if (len(toks) <= c.part_tokens) { return -1; }
+    let bounds = cut_parts(tk, toks, c.part_tokens);
+    g_page_seq++;
+    let p = StoredPage { id: f"p{g_page_seq}", source: source, title: title, stamp: stamp };
+    p.path = file.join(pages_dir(), f"{os.getpid()}_{g_page_seq}.stpg");
+    let parts = len(bounds) - 1;
+    let bin = "STPG" + u32(1) + u32(parts) + u32(len(toks));
+    for (b in bounds) { bin += u32(b); }
+    for (t in toks) { bin += u32(t); }
+    if (file.write(p.path, bin) == 0) { return -1; }
+    p.bounds = bounds;
+    for (k, parts) {
+        // the outline: each part's first line
+        let head: []int;
+        let to = bounds[k] + 40;
+        if (to > bounds[k + 1]) { to = bounds[k + 1]; }
+        for (i, to - bounds[k]) { head.push(toks[bounds[k] + i]); }
+        p.heads.push(first_line(decode_clean(tk, head)));
+    }
+    g_pages.push(p);
+    return len(g_pages) - 1;
+}
+
+priv fn text_hash(s: string): long {
+    let h: long = 1469598103;
+    for (i, len(s)) { h = (h * 31 + ((long)s[i] & 255)) & 0xFFFFFFFFFFFF; }
+    return h;
+}
+
+priv fn find_page(name: string): int {
+    let n = name.trim();
+    for (i, len(g_pages)) { if (g_pages[i].id == n) { return i; } }
+    for (i, len(g_pages)) { if (g_pages[i].source == n) { return i; } }   // models sometimes give the URL
+    return -1;
+}
+
+// What the model gets for a stored page: the first part and an outline.
+priv fn page_intro(tk: *Tokenizer, i: int): string {
+    let p = &g_pages[i];
+    let parts = len(p.bounds) - 1;
+    let total = p.bounds[parts];
+    let name = p.source;
+    if (p.title != "") { name = p.title + " (" + p.source + ")"; }
+    let out = f"{name} is long ({total} tokens), so it is stored as page {p.id} in {parts} parts. Part 1 of {parts}:\n\n";
+    let r = part_ids(p, 0);
+    if (!r.ok()) { return "error: " + r.error(); }
+    out += decode_clean(tk, r.value());
+    out += f"\n\n[Outline of page {p.id}:";
+    let listed = parts;
+    if (listed > 30) { listed = 30; }
+    for (k, listed) { out += f"\n{k + 1}. {p.heads[k]}"; }
+    if (parts > listed) { out += f"\n... parts {listed + 1} to {parts}: use search_page to find what is in them"; }
+    out += f"\nTo find something specific (a name, an option, a number), call search_page with page \"{p.id}\" and its words; then read_part gives the whole part. Part 1 is above: do not read it again.]";
     return out;
+}
+
+fn read_part(c: *ToolCfg, tk: *Tokenizer, page: string, part: int): string {
+    let i = find_page(page);
+    if (i < 0) {
+        if (len(g_pages) == 0) { return "error: no page is stored; fetch_url or read_file stores long ones"; }
+        let ids = "";
+        for (k, len(g_pages)) { if (k > 0) { ids += ", "; } ids += g_pages[k].id + " (" + g_pages[k].source + ")"; }
+        return "error: no stored page " + page + "; there are " + ids;
+    }
+    let p = &g_pages[i];
+    let parts = len(p.bounds) - 1;
+    if (part < 1 || part > parts) { return f"error: page {p.id} has parts 1 to {parts}"; }
+    let r = part_ids(p, part - 1);
+    if (!r.ok()) { return "error: " + r.error(); }
+    let out = f"Page {p.id} ({p.source}), part {part} of {parts}:\n\n" + decode_clean(tk, r.value());
+    if (part < parts) { out += f"\n\n[part {part + 1} comes next: {p.heads[part]}]"; }
+    else { out += "\n\n[end of the page]"; }
+    return out;
+}
+
+priv fn words_of(q: string): []string {
+    let w: []string;
+    let cur = "";
+    let low = q.lower() + " ";
+    for (i, len(low)) {
+        let ch = low[i];
+        if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ((int)ch & 128) != 0 || ch == '_') { cur += ch; }
+        else {
+            if (len(cur) >= 2 && !w.contains(cur)) { w.push(cur); }
+            cur = "";
+        }
+    }
+    return w;
+}
+
+priv fn count_of(hay: string, w: string): int {
+    let n = 0;
+    let at = hay.index_of(w, 0);
+    while (at >= 0 && n < 20) { n++; at = hay.index_of(w, at + len(w)); }
+    return n;
+}
+
+fn search_page(c: *ToolCfg, tk: *Tokenizer, page: string, query: string): string {
+    let i = find_page(page);
+    if (i < 0) { return read_part(c, tk, page, 1); }   // the same error, with the pages there are
+    let p = &g_pages[i];
+    let words = words_of(query);
+    if (len(words) == 0) { return "error: give words to look for"; }
+    let parts = len(p.bounds) - 1;
+    let scores: []int;
+    let snips: []string;
+    for (k, parts) {
+        let r = part_ids(p, k);
+        if (!r.ok()) { return "error: " + r.error(); }
+        let text = decode_clean(tk, r.value());
+        let low = text.lower();
+        let score = 0;
+        let found = 0;
+        let first = -1;
+        for (w in words) {
+            let n = count_of(low, w);
+            if (n > 0) {
+                found++;
+                score += n;
+                let at = low.index_of(w, 0);
+                if (first < 0 || at < first) { first = at; }
+            }
+        }
+        if (found == len(words)) { score += 100; }   // all the words: first
+        scores.push(score);
+        let snip = "";
+        if (first >= 0) {
+            let a = first - 80;
+            if (a < 0) { a = 0; }
+            while (a > 0 && ((int)text[a] & 0xC0) == 0x80) { a--; }
+            let e = utf8_cut(text, a, 200);
+            snip = text.substring(a, e - a).replace("\n", " ").trim();
+        }
+        snips.push(snip);
+    }
+    let out = "";
+    let shown_n = 0;
+    while (shown_n < 3) {
+        let best = -1;
+        for (k, parts) { if (scores[k] > 0 && (best < 0 || scores[k] > scores[best])) { best = k; } }
+        if (best < 0) { break; }
+        out += f"part {best + 1}: ...{snips[best]}...\n";
+        scores[best] = 0;
+        shown_n++;
+    }
+    if (out == "") { return f"no part of page {p.id} mentions " + query; }
+    return f"Parts of page {p.id} that mention it (read one with read_part):\n" + out;
 }
 
 // ---- run_code ----
