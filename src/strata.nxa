@@ -320,6 +320,7 @@ fn generate(e: *Engine, s: *Sampler, n_max: int, echo: bool, st: *Stats): string
     let n = 0;
     let t0: float = st_now_ms();
     while (n_max < 0 || n < n_max) {
+        tokenizer.ban(&e.tk, e.m.logits);
         let id = sampler.sample(s, e.m.logits, e.m.vocab, &e.kv.tokens);
         if (tokenizer.is_stop(&e.tk, id)) { break; }
         let piece = tokenizer.detok_push(&e.tk, &d, id);
@@ -345,6 +346,7 @@ fn generate_tools(e: *Engine, s: *Sampler, n_max: int, st: *Stats): string {
     st.shown = 0;
     let t0: float = st_now_ms();
     while (n_max < 0 || n < n_max) {
+        tokenizer.ban(&e.tk, e.m.logits);
         let id = sampler.sample(s, e.m.logits, e.m.vocab, &e.kv.tokens);
         if (tokenizer.is_stop(&e.tk, id)) { break; }
         text += tokenizer.detok_push(&e.tk, &d, id);
@@ -352,10 +354,8 @@ fn generate_tools(e: *Engine, s: *Sampler, n_max: int, st: *Stats): string {
         let safe = len(text) - (len(tag) - 1);
         let at = text.index_of(tag, 0);
         if (at >= 0 && safe > at) { safe = at; }
-        if (st.shown == 0) {
-            let lead = text.trim();
-            if (lead == "" || lead[0] == '{' || lead[0] == '[' || lead[0] == '<' || lead[0] == '`') { safe = 0; }
-        }
+        let h = call_hold(text);
+        if (safe > h) { safe = h; }
         if (safe > st.shown) {
             io.print(text.substring(st.shown, safe - st.shown));
             io.flush();
@@ -367,6 +367,44 @@ fn generate_tools(e: *Engine, s: *Sampler, n_max: int, st: *Stats): string {
     st.gen_ms += st_now_ms() - t0;
     st.gen_tok += n;
     return text;
+}
+
+// How much of a reply being written can be shown while tools are on. Models
+// write calls in a fence (```json), in a tag of their own (<tool>, <xml>) or as
+// a bare object, at the start or after some text. Everything from the first
+// line that starts like one ({, [, <), or the first fence whose body does, is
+// held back to the end: the handler sends what is left once the calls are
+// taken out. A fence of other code (```python) streams as it is written.
+fn call_hold(text: string): int {
+    let at = 0;
+    let n = len(text);
+    while (at < n) {
+        let nl = text.index_of("\n", at);
+        let line = "";
+        if (nl < 0) { line = text.substring(at, -1).trim(); } else { line = text.substring(at, nl - at).trim(); }
+        if (nl < 0) {
+            // the line being written: held while it could still open a call
+            if (line == "" || line[0] == '{' || line[0] == '[' || line[0] == '<' || line[0] == '`') { return at; }
+            return n;
+        }
+        if (line != "" && (line[0] == '{' || line[0] == '[' || line[0] == '<')) { return at; }
+        if (line.starts_with("```")) {
+            // what the fence holds decides
+            let from = nl + 1;
+            while (from < n && (text[from] == ' ' || text[from] == '\t' || text[from] == '\n' || text[from] == '\r')) { from++; }
+            if (from >= n) { return at; }
+            if (text[from] == '{' || text[from] == '[' || text[from] == '<') { return at; }
+            // other code: on past its closing fence
+            let close = text.index_of("```", nl + 1);
+            if (close < 0) { return n; }
+            let after = text.index_of("\n", close);
+            if (after < 0) { return n; }
+            at = after + 1;
+            continue;
+        }
+        at = nl + 1;
+    }
+    return n;
 }
 
 // A tool's result, shortened for the terminal.
@@ -612,7 +650,7 @@ fn cmd_chat(o: *Opts): Result[void] {
             let made: []string;
             while (true) {
                 let calls = json.array();
-                let content = find_calls(reply, &tg, &calls);
+                let content = drop_echoes(find_calls(reply, &tg, &calls));
                 if (calls.len() == 0 || last) {
                     if (len(reply) > st.shown) { io.print(reply.substring(st.shown, -1)); }
                     break;
@@ -1396,6 +1434,7 @@ fn complete(srv: *Server, text: string, g: *Gen, kind: int, name: string, id: st
     out.reason = "length";
     while (n < n_max) {
         if (jc_on && st_json_mask(srv.jc, e.m.logits, e.m.vocab) == 0) { out.reason = "stop"; break; }
+        tokenizer.ban(&e.tk, e.m.logits);
         let id2 = sampler.sample(&s, e.m.logits, e.m.vocab, &e.kv.tokens);
         if (tokenizer.is_stop(&e.tk, id2)) { out.reason = "stop"; break; }
         all += tokenizer.detok_push(&e.tk, &d, id2);
@@ -1437,11 +1476,11 @@ fn complete(srv: *Server, text: string, g: *Gen, kind: int, name: string, id: st
         if (json_end) { out.reason = "stop"; break; }
         let safe = len(all) - hold;
         if (call_at >= 0 && safe > call_at) { safe = call_at; }
-        // a reply that opens like a call written some other way ({, [, <, ```) is
-        // held back whole: the handler sends what is left once the calls are read
-        if (g.tools && emitted == 0) {
-            let lead = all.trim();
-            if (lead == "" || lead[0] == '{' || lead[0] == '[' || lead[0] == '<' || lead[0] == '`') { safe = 0; }
+        // what may be a call written some other way is held back: the handler
+        // sends what is left once the calls are read
+        if (g.tools) {
+            let h = call_hold(all);
+            if (safe > h) { safe = h; }
         }
         if (streaming && safe > emitted) {
             if (!api.send(st, chunk_for(kind, name, id, all.substring(emitted, safe - emitted), first))) {
@@ -1492,10 +1531,30 @@ fn add_call(calls: *Json, body: string, names: *[]string) {
     calls.push(c);
 }
 
+// Tool results the model wrote out itself (copying earlier ones, or making
+// them up): only Strata's are real, so they are taken out of the reply.
+fn drop_echoes(text: string): string {
+    let open = "<tool_response>";
+    let close = "</tool_response>";
+    let out = text;
+    let at = out.index_of(open, 0);
+    while (at >= 0) {
+        let e = out.index_of(close, at);
+        if (e < 0) { out = out.substring(0, at); break; }
+        let rest = out.substring(e + len(close), -1);
+        let skip = 0;
+        while (skip < len(rest) && (rest[skip] == ' ' || rest[skip] == '\n' || rest[skip] == '\r' || rest[skip] == '\t')) { skip++; }
+        out = out.substring(0, at) + rest.substring(skip, -1);
+        at = out.index_of(open, at);
+    }
+    if (len(out) == len(text)) { return text; }
+    return rtrim(out);
+}
+
 fn split_reply(text: string, g: *Gen): Json {
     let content = text;
     let calls = json.array();
-    if (g.tools) { content = find_calls(text, g, &calls); }
+    if (g.tools) { content = drop_echoes(find_calls(text, g, &calls)); }
     let r = json.object();
     r.set("content", json.string(content));
     r.set("calls", calls);

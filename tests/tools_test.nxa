@@ -88,7 +88,7 @@ fn main(args: []string): int {
     if (joined != whole) { io.println(f"FAIL parts rejoin: {len(joined)} vs {len(whole)} bytes"); fails++; }
     io.println(f"strata.nxa: {k - 1} parts");
     has("search", tools.search_page(&c, &tk, "p1", "MAX_TOOL_ROUNDS"), "part ");
-    has("search none", tools.search_page(&c, &tk, "p1", "zzqqxx"), "no part of page p1");
+    has("search none", tools.search_page(&c, &tk, "p1", "zzqqxx"), "No part of page p1 (strata.nxa)");
     has("same file again", tools.read_file(&c, &tk, "strata.nxa"), "page p1 ");
     has("read", tools.read_file(&c, &tk, "tools.nxa"), "Built-in tools");
     let win = os.path_sep() == "\\";

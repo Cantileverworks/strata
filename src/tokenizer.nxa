@@ -31,6 +31,7 @@ struct Tokenizer {
     eos: int = -1;
     add_bos: bool;
     stops: []int;
+    bans: []int;        // tokens that open a turn: never part of a reply
     pre: int = 2;
     cache: map[string][]int;
 }
@@ -173,7 +174,19 @@ fn load(g: *Gguf): Result[Tokenizer] {
         let id = t.ids.get(name).or(-1);
         if (id >= 0 && !t.stops.contains(id)) { t.stops.push(id); }
     }
+    // A model that writes one of these is starting a turn of its own (after a
+    // tool result, qwen2.5 sometimes does): banned, so it answers instead.
+    let turn_names = ["<|im_start|>", "<|start_header_id|>", "<start_of_turn>", "<|user|>", "<|assistant|>", "<|system|>"];
+    for (name in turn_names) {
+        let id = t.ids.get(name).or(-1);
+        if (id >= 0 && !t.stops.contains(id)) { t.bans.push(id); }
+    }
     return ok(t);
+}
+
+// Rules out the banned tokens before sampling.
+fn ban(t: *Tokenizer, logits: *float32) {
+    for (id in t.bans) { logits[id] = -1e30; }
 }
 
 fn n_vocab(t: *Tokenizer): int { return len(t.vocab); }

@@ -975,8 +975,8 @@ fn search_page(c: *ToolCfg, tk: *Tokenizer, page: string, query: string): string
         scores[best] = 0;
         shown_n++;
     }
-    if (out == "") { return f"no part of page {p.id} mentions " + query; }
-    return f"Parts of page {p.id} that mention it (read one with read_part):\n" + out;
+    if (out == "") { return f"No part of page {p.id} ({p.source}) mentions " + query; }
+    return f"Parts of page {p.id} ({p.source}) that mention it (read one with read_part):\n" + out;
 }
 
 // ---- run_code ----
