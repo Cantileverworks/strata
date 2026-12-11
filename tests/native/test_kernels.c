@@ -160,6 +160,7 @@ static void check_repack(int ntok) {
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);   /* show progress even when piped */
     st_threads_init(0);
     check_repack(1); check_repack(3); check_repack(4); check_repack(37);
     printf("avx2=%d threads=%d cores=%d\n", st_cpu_avx2(), st_threads_count(), st_cpu_cores());

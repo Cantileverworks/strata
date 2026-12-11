@@ -500,7 +500,10 @@ static void* pool_worker(void* arg)
 {
     int tid = (int)(intptr_t)arg;
     if (g_pin) pin_thread(tid);
-    int seen = atomic_load(&P.gen);
+    /* the generation the pool was made at (0), not the current one: a job can be
+     * posted before this thread first runs, and it must still take part in it,
+     * or st_parallel waits for it forever */
+    int seen = 0;
     for (;;) {
         double t0 = 0;
         int spins = 0;
