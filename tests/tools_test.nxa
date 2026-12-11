@@ -72,6 +72,7 @@ fn main(args: []string): int {
     has("by source", tools.read_part(&c, &tk, "strata.nxa", 3), "part 3 of ");
     has("bad part", tools.read_part(&c, &tk, "p1", 999), "has parts 1 to ");
     has("bad page", tools.read_part(&c, &tk, "p9", 1), "there are p1 (strata.nxa)");
+    has("placeholder id", tools.read_part(&c, &tk, "<page-id>", 2), "Page p1 (strata.nxa), part 2");
     // the parts, put back together, are the file exactly
     let whole = file.read("src/strata.nxa").replace("\r\n", "\n");
     let joined = "";
