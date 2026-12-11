@@ -79,7 +79,7 @@ The page is one file, [web/index.html](web/index.html), with no external scripts
 
 ## Built-in tools
 
-Strata can run tools itself while a model answers. The model calls one, Strata runs it and hands back the result, and the model goes on, up to 8 times per answer. The terminal chat and the browser chat use them automatically.
+Strata can run tools itself while a model answers. The model calls one, Strata runs it and hands back the result, and the model goes on, up to 8 times per answer. The terminal chat and the browser chat use them automatically. A web address or a shared file named in your message (`https://...`, `README.md`, `src/main.py`) is fetched or read before the model starts, because small models often answer about them from memory instead of calling the tool. This happens in the browser chat and the API.
 
 | tool | what it does | on by default |
 |---|---|---|
