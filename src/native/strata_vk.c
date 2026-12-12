@@ -1241,10 +1241,14 @@ void sv_prof_report(void) {
                                    "rmsnorm", "elt", "rope", "kv_store", "attn", "attn_merge", "attn_d256",
                                    "kv_store_q8", "attn_q8", "attn_q8_d256", "quant_act", "attn_pf", "attn_pf_q8",
                                    "mmq_f32", "mmq_f16", "mmq_q4_0", "mmq_q8_0", "mmq_q4_k", "mmq_q5_k", "mmq_q6_k", "" };
+    static const char* q[] = { "f32", "f16", "q4_0", "q8_0", "q4_k", "q5_k", "q6_k", "" };
     if (!g_vk_debug) return;
     for (int i = 0; i < P_COUNT; i++) {
         if (!g_prof_n[i]) continue;
-        fprintf(stderr, "  gpu %-10s %6ld calls %9.1f ms  (%.3f ms each)\n", names[i], g_prof_n[i], g_prof_ms[i], g_prof_ms[i] / g_prof_n[i]);
+        char nm[32];
+        if (i < P_MVQ) snprintf(nm, sizeof nm, "%s", names[i]);
+        else snprintf(nm, sizeof nm, "%s_%s", i < P_MVQ8 ? "mvq" : (i < P_MVQ4 ? "mvq8" : "mvq4"), q[(i - P_MVQ) % 8]);
+        fprintf(stderr, "  gpu %-10s %6ld calls %9.1f ms  (%.3f ms each)\n", nm, g_prof_n[i], g_prof_ms[i], g_prof_ms[i] / g_prof_n[i]);
         g_prof_ms[i] = 0; g_prof_n[i] = 0;
     }
 }

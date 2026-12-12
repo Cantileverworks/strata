@@ -745,6 +745,8 @@ fn cmd_bench(o: *Opts): Result[void] {
         let t0: float = st_now_ms();
         model.eval(&e.m, &e.kv, toks, false);
         let pm: float = st_now_ms() - t0;
+        let prof = st_env_int("STRATA_VK_DEBUG", 0) == 2 && r > 0;   // GPU time per kernel
+        if (prof) { io.eprintln("prompt:"); sv_prof_report(); }
         let t1: float = st_now_ms();
         for (i, n_gen) {
             let id = st_argmax(e.m.logits, e.m.vocab);
@@ -752,6 +754,7 @@ fn cmd_bench(o: *Opts): Result[void] {
             model.eval(&e.m, &e.kv, one, false);
         }
         let gm: float = st_now_ms() - t1;
+        if (prof) { io.eprintln("generation:"); sv_prof_report(); }
         let pps = (float)len(toks) * 1000.0 / pm;
         let gps = (float)n_gen * 1000.0 / gm;
         let label = "warm-up";
@@ -2685,6 +2688,40 @@ fn handle(srv: *Server, req: HttpRequest): int {
     return api.reply_error(req, 404, "no such endpoint: " + m + " " + path);
 }
 
+// Computes the browser chat's start (the system prompt with every built-in
+// tool, about 2000 tokens) before the first request, which then reuses it.
+fn warm_tools(srv: *Server) {
+    if (!srv.loaded) { return; }
+    let sdefs = tools.defs(&srv.tc);
+    if (sdefs.len() == 0) { return; }
+    let e = &srv.e;
+    let tdefs = json.array();
+    let builtin: []string;
+    for (i, sdefs.len()) {
+        builtin.push(tool_fn(sdefs.get(i)).get("name").as_string());
+        tdefs.push(sdefs.get(i));
+    }
+    let g = Gen {};
+    g.tools = true;
+    let msgs = json.array();
+    let um = json.object();
+    um.set("role", json.string("user"));
+    um.set("content", json.string("hi"));
+    msgs.push(um);
+    srv.tc.cwd = "";
+    let r = render_chat(&e.tp, msgs, extra_for(&g, tdefs, builtin, &srv.tc));
+    if (!r.ok()) { return; }
+    let toks: []int;
+    if (e.tk.add_bos && e.tk.bos >= 0) { toks.push(e.tk.bos); }
+    for (t in tokenizer.encode(&e.tk, r.value(), true)) { toks.push(t); }
+    if (len(toks) + 256 > e.kv.cfg.max_ctx) { return; }
+    let t0: float = st_now_ms();
+    kvcache.clear(&e.kv);
+    if (!model.eval(&e.m, &e.kv, toks, false)) { kvcache.clear(&e.kv); return; }
+    let ms: float = st_now_ms() - t0;
+    io.eprintln(term.dim(f"  tool prompt ready ({len(toks)} tokens in {ms:.0} ms): the first chat starts at once"));
+}
+
 fn cmd_serve(o: *Opts): Result[void] {
     let srv = Server { o: o };
     if (o.origins != "") {
@@ -2707,6 +2744,7 @@ fn cmd_serve(o: *Opts): Result[void] {
     io.eprintln(term.dim("  OpenAI: /v1/chat/completions /v1/completions /v1/models"));
     io.eprintln(term.dim("  Built-in tools (browser chat, and requests with \"strata_tools\": true): " + tools.summary(&srv.tc)));
     if (!srv.loaded) { io.eprintln(term.dim("  no model loaded yet; the first request loads the one it names")); }
+    warm_tools(&srv);
     while (true) {
         let r = http.accept(hs);
         if (!r.ok()) { continue; }
