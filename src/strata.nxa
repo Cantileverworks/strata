@@ -106,6 +106,7 @@ struct Gen {
     tools: bool;          // tools were given: <tool_call> blocks are JSON-checked and parsed
     tool_names: []string;
     tool_params: []string;   // each tool's parameters schema, as JSON text
+    force: []string;      // the reply must be one call to one of these tools
 }
 
 fn usage() {
@@ -146,7 +147,7 @@ fn usage() {
     io.println("  --prompt-tokens N     bench prompt length (512)");
     io.println("  -p, --port N          serve: port (11435; Ollama itself uses 11434)");
     io.println("  --origins LIST        serve: browser origins allowed besides local pages, comma-separated (* = any)");
-    io.println("  --tools LIST          built-in tools for chat and serve: calc, time, text, files, web, code;");
+    io.println("  --tools LIST          built-in tools for chat and serve: calc, time, text, files, write, web, code;");
     io.println("                        default = calc,time,text,files; all; none");
     io.println("  --tools-dir DIRS      folders the files and code tools may use (the current folder)");
     io.println("  -v, --verbose         timings and memory after each answer");
@@ -1248,6 +1249,31 @@ fn schema_root(h: long, text: string): int {
 // What a call in <tool_call> tags must look like: {"name": one of the tools,
 // "arguments": an object}, the arguments following the tool's parameters when
 // there is only one tool.
+// The JSON a forced call must be: {"name": one of g.force, "arguments": ...}
+// (the arguments follow the tool's schema when only one tool is allowed).
+fn forced_root(h: long, g: *Gen): int {
+    let root = st_json_node_new(h);
+    let name = st_json_node_new(h);
+    for (n in g.force) {
+        let raw = json.stringify(json.string(n));
+        st_json_node_lit(h, name, raw, len(raw));
+    }
+    let args = -1;
+    if (len(g.force) == 1) {
+        for (i, len(g.tool_names)) {
+            if (g.tool_names[i] == g.force[0] && g.tool_params[i] != "") { args = schema_root(h, g.tool_params[i]); }
+        }
+    }
+    if (args < 0) {
+        args = st_json_node_new(h);
+        st_json_node_set(h, args, 1, -1, 0, -1);
+    }
+    st_json_node_key(h, root, "\"name\"", 6, name, 1);
+    st_json_node_key(h, root, "\"arguments\"", 11, args, 1);
+    st_json_node_set(h, root, 1, -1, 0, -1);
+    return root;
+}
+
 fn tool_call_root(h: long, g: *Gen): int {
     let root = st_json_node_new(h);
     let name = st_json_node_new(h);
@@ -1382,9 +1408,12 @@ fn ensure_jc(srv: *Server) {
 fn complete(srv: *Server, text: string, g: *Gen, kind: int, name: string, id: string, st: *Stream, streaming: bool): Outcome {
     let e = &srv.e;
     let out = Outcome { reason: "stop" };
+    let forced = g.tools && len(g.force) > 0;
+    let ptext = text;
+    if (forced) { ptext = text + "<tool_call>\n"; }   // the reply is begun as a call
     let toks: []int;
     if (e.tk.add_bos && e.tk.bos >= 0) { toks.push(e.tk.bos); }
-    for (t in tokenizer.encode(&e.tk, text, true)) { toks.push(t); }
+    for (t in tokenizer.encode(&e.tk, ptext, true)) { toks.push(t); }
     let max_ctx = e.kv.cfg.max_ctx;
     // a prompt too long for the context keeps its start and its end
     let limit = max_ctx - 256;
@@ -1431,13 +1460,16 @@ fn complete(srv: *Server, text: string, g: *Gen, kind: int, name: string, id: st
     if (g.json || g.tools) {
         ensure_jc(srv);
         st_json_schema_clear(srv.jc);
-        if (g.tools) { jroot = tool_call_root(srv.jc, g); }
+        if (forced) { jroot = forced_root(srv.jc, g); }
+        else if (g.tools) { jroot = tool_call_root(srv.jc, g); }
         else if (g.schema != "") { jroot = schema_root(srv.jc, g.schema); }
     }
     if (g.json && !g.tools) { st_json_reset(srv.jc, jroot, 0); jc_on = true; }
+    if (forced) { st_json_reset(srv.jc, jroot, 0); jc_on = true; }
     if (g.tools && len(tag) - 1 > hold) { hold = len(tag) - 1; }
     let d = tokenizer.Detok {};
     let all = "";
+    if (forced) { all = "<tool_call>\n"; call_at = 0; }
     let emitted = 0;
     let first = true;
     let t1: float = st_now_ms();
@@ -1456,7 +1488,7 @@ fn complete(srv: *Server, text: string, g: *Gen, kind: int, name: string, id: st
             st_json_feed(srv.jc, b, len(b));
             if (st_json_done(srv.jc)) {
                 jc_on = false;
-                if (!g.tools) { json_end = true; }
+                if (!g.tools || forced) { json_end = true; }   // a forced call is the whole reply
                 scan = len(all);
             }
         } else if (g.tools) {
@@ -1523,8 +1555,80 @@ fn complete(srv: *Server, text: string, g: *Gen, kind: int, name: string, id: st
 // The reply split into its text and its tool calls: {"content": ..., "calls":
 // [{"function": {"name": ..., "arguments": {...}}}]} (Ollama's shape for calls).
 
+// JSON as models write it, made strict: 'single-quoted' and """triple-quoted"""
+// strings, line breaks inside strings, Python's True / False / None, and
+// trailing commas. Used only when the text does not parse as it is.
+fn relax_json(s: string): string {
+    let out = "";
+    let i = 0;
+    let n = len(s);
+    while (i < n) {
+        let c = s[i];
+        if (c == '"' || c == '\'') {
+            let q = c;
+            let triple = i + 2 < n && s[i + 1] == q && s[i + 2] == q;
+            if (triple) { i += 3; } else { i++; }
+            out += "\"";
+            while (i < n) {
+                let d = s[i];
+                if (triple) {
+                    if (d == q && i + 2 < n && s[i + 1] == q && s[i + 2] == q) { i += 3; break; }
+                } else if (d == q) { i++; break; }
+                if (d == '\\' && i + 1 < n) {
+                    let e = s[i + 1];
+                    if (e == '\'') { out += "'"; }
+                    else { out += d; out += e; }
+                    i += 2;
+                    continue;
+                }
+                if (d == '"') { out += "\\\""; }
+                else if (d == '\n') { out += "\\n"; }
+                else if (d == '\r') { out += "\\r"; }
+                else if (d == '\t') { out += "\\t"; }
+                else { out += d; }
+                i++;
+            }
+            out += "\"";
+            continue;
+        }
+        if (c == ',') {
+            // a trailing comma: before } or ]
+            let k = i + 1;
+            while (k < n && (s[k] == ' ' || s[k] == '\n' || s[k] == '\r' || s[k] == '\t')) { k++; }
+            if (k < n && (s[k] == '}' || s[k] == ']')) { i++; continue; }
+        }
+        let lit = py_word(s, i);
+        if (lit != "") {
+            if (lit == "true") { i += 4; } else { i += 5; }
+            if (lit == "null") { i -= 1; }
+            out += lit;
+            continue;
+        }
+        out += c;
+        i++;
+    }
+    return out;
+}
+
+// True, False or None standing alone at i: its JSON word, else "".
+fn py_word(s: string, i: int): string {
+    if (i > 0 && is_word_char(s[i - 1])) { return ""; }
+    let words = ["True", "False", "None"];
+    let js = ["true", "false", "null"];
+    for (k, 3) {
+        let w = words[k];
+        if (s.substring(i, len(w)) == w && (i + len(w) >= len(s) || !is_word_char(s[i + len(w)]))) { return js[k]; }
+    }
+    return "";
+}
+
+fn is_word_char(c: char): bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
 fn add_call(calls: *Json, body: string, names: *[]string) {
     let j: Json = json.parse(body);
+    if (!j.ok() || !j.is_object()) { j = json.parse(relax_json(body)); }
     if (!j.ok() || !j.is_object()) { return; }
     let fname = j.get("name").as_string();
     if (fname == "") { return; }
@@ -1587,6 +1691,7 @@ fn rtrim(s: string): string {
 fn object_end(s: string, at: int): int {
     let depth = 0;
     let in_str = false;
+    let quote = '"';
     let esc = false;
     let i = at;
     while (i < len(s)) {
@@ -1594,8 +1699,8 @@ fn object_end(s: string, at: int): int {
         if (in_str) {
             if (esc) { esc = false; }
             else if (c == '\\') { esc = true; }
-            else if (c == '"') { in_str = false; }
-        } else if (c == '"') { in_str = true; }
+            else if (c == quote) { in_str = false; }
+        } else if (c == '"' || c == '\'') { in_str = true; quote = c; }
         else if (c == '{') { depth++; }
         else if (c == '}') {
             depth--;
@@ -1627,8 +1732,9 @@ fn find_calls(text: string, g: *Gen, calls: *Json): string {
     let p = text.index_of("{", 0);
     while (p >= 0) {
         let e = object_end(text, p);
-        if (e < 0) { break; }
+        if (e < 0) { p = text.index_of("{", p + 1); continue; }   // an apostrophe in prose, say
         let j: Json = json.parse(text.substring(p, e - p));
+        if (!j.ok() || !j.is_object()) { j = json.parse(relax_json(text.substring(p, e - p))); }
         if (j.ok() && j.is_object() && g.tool_names.contains(j.get("name").as_string())) {
             let before = calls.len();
             add_call(calls, text.substring(p, e - p), &g.tool_names);
@@ -1870,10 +1976,14 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
     // answers, as if it had called the tool: small models often answer about
     // it from memory instead.
     if (len(builtin) > 0 && msgs.is_array() && msgs.len() > 0 && msgs.get(msgs.len() - 1).get("role").as_string() == "user") {
-        let pre = tools.named_targets(&srv.tc, content_text(msgs.get(msgs.len() - 1).get("content")));
+        let utext = content_text(msgs.get(msgs.len() - 1).get("content"));
+        let pre = tools.named_targets(&srv.tc, utext);
+        let whole = "";
+        if (builtin.contains("write_file")) { whole = tools.whole_file_target(utext); }
         let pcalls = json.array();
         for (k, pre.len()) {
             if (!builtin.contains(pre.get(k).get("name").as_string())) { continue; }
+            if (whole != "" && pre.get(k).get("arguments").get("path").as_string() == whole) { continue; }   // to be replaced: not read
             let pc = json.object();
             pc.set("function", pre.get(k));
             pcalls.push(pc);
@@ -1909,8 +2019,28 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
             round = 1;
         }
     }
+    // Asked to make or change a file, small models often show the new text
+    // instead of writing it: the first reply is then a write_file or edit_file call.
+    // (the user's message: the last one, or the one before the files it named were read)
+    let umsg = "";
+    if (msgs.is_array() && round <= 1) {
+        let k = msgs.len() - 1;
+        while (k >= 0 && msgs.get(k).get("role").as_string() != "user") {
+            let rl = msgs.get(k).get("role").as_string();
+            if (rl != "tool" && !(rl == "assistant" && round == 1)) { k = -1; } else { k--; }
+        }
+        if (k >= 0) { umsg = content_text(msgs.get(k).get("content")); }
+    }
+    if (builtin.contains("write_file") && umsg != "") {
+        if (tools.write_intent(&srv.tc, umsg)) {
+            g.force.push("write_file");
+            if (builtin.contains("edit_file") && tools.whole_file_target(umsg) == "") { g.force.push("edit_file"); }
+            io.eprintln(term.dim("  the message asks to write a file: the reply begins with a write_file or edit_file call"));
+        }
+    }
     while (true) {
         let o1 = complete(srv, text, &g, kind, name, id, &st, streaming);
+        g.force.clear();   // only the first reply
         oc.prompt_n += o1.prompt_n;
         oc.prompt_ms += o1.prompt_ms;
         oc.gen_n += o1.gen_n;

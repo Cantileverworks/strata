@@ -485,7 +485,7 @@ function messageEl(chat, m, idx) {
 const STEP = { calculate: "Calculated", get_time: "Checked the time", list_files: "Listed", read_file: "Read",
   fetch_url: "Fetched", run_code: "Ran", search_page: "Searched", read_part: "Read",
   convert_units: "Converted", date_calc: "Worked out", count_text: "Counted", web_search: "Searched the web for",
-  wikipedia: "Looked up", weather: "Checked the weather in" };
+  wikipedia: "Looked up", weather: "Checked the weather in", write_file: "Wrote", edit_file: "Edited" };
 function stepHtml(s) {
   const a = s.arguments || {};
   let what = a.expression || a.path || a.url || (a.language ? a.language + " code" : "") || a.query || a.topic || a.place || "";
@@ -497,7 +497,9 @@ function stepHtml(s) {
   if (s.name === "search_page") what = (src || "page " + (a.page || "")) + " for \u201c" + (a.words || a.query || "") + "\u201d";
   if (s.name === "read_part") what = "part " + (a.part || "") + " of " + (src || "page " + (a.page || ""));
   const label = (STEP[s.name] || s.name) + (what ? " " + what : "") + (s.name === "list_files" && !a.path ? " the folder" : "");
-  const code = s.name === "run_code" && a.code ? esc(a.code) + "\n\n→ " : "";
+  let code = s.name === "run_code" && a.code ? esc(a.code) + "\n\n→ " : "";
+  if (s.name === "write_file" && a.content) code = esc(a.content) + "\n\n→ ";
+  if (s.name === "edit_file") code = esc("- " + String(a.find || "").split("\n").join("\n- ") + "\n+ " + String(a.replace || "").split("\n").join("\n+ ")) + "\n\n→ ";
   return '<details class="step"><summary>' + esc(label) + "</summary><pre>" + code + esc(s.result || "") + "</pre></details>";
 }
 

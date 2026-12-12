@@ -104,7 +104,7 @@ fn main(args: []string): int {
     let tk = tkr.value();
     tools.fit_context(&c, 4096);   // parts of 819 tokens
     has("summary", tools.summary(&c), "run_code");
-    if (tools.defs(&c).len() != 14) { io.println("FAIL defs count"); fails++; }
+    if (tools.defs(&c).len() != 16) { io.println("FAIL defs count"); fails++; }
     has("list", tools.list_files(&c, "."), "tools.nxa");
     has("list sub", tools.list_files(&c, "native"), "strata_native.c");
     // a long file: stored, in parts of whole lines
@@ -163,6 +163,71 @@ fn main(args: []string): int {
     check("named none", json.stringify(tools.named_targets(&c, "What is 2.5 times e.g. 3? nope.txt")), "[]");
     check("named folder", json.stringify(tools.named_targets(&c, "open `native/strata_native.h`, please")), "[{\"arguments\":{\"path\":\"native/strata_native.h\"},\"name\":\"read_file\"}]");
     check("named off", json.stringify(tools.named_targets(&dc, "https://example.com")), "[]");
+    // write_file, edit_file: in a fresh folder of their own
+    let wd = file.join(os.tempdir(), f"strata_write_test_{os.getpid()}");
+    file.mkdir(wd);
+    let wr = tools.parse("write,files", wd);
+    if (!wr.ok()) { io.println("FAIL write parse: " + wr.error()); return 1; }
+    let w = wr.value();
+    has("create", tools.write_file(&w, "notes.txt", "one\ntwo\n", ""), "Created notes.txt (8 B, 2 lines)");
+    check("created text", file.read(file.join(wd, "notes.txt")), "one\ntwo\n");
+    has("exists", tools.write_file(&w, "notes.txt", "x", ""), "already exists (8 B). Call write_file again with mode overwrite");
+    check("not replaced", file.read(file.join(wd, "notes.txt")), "one\ntwo\n");
+    has("append", tools.write_file(&w, "notes.txt", "three", "append"), "Added 5 bytes to notes.txt");
+    check("appended", file.read(file.join(wd, "notes.txt")), "one\ntwo\nthree");
+    let ow = tools.write_file(&w, "notes.txt", "fresh\n", "overwrite");
+    has("overwrite", ow, "Replaced notes.txt (6 B, 1 lines); the old version is saved at ");
+    let bk = ow.substring(ow.index_of("saved at ", 0) + 9, -1);
+    check("backup kept", file.read(bk), "one\ntwo\nthree");
+    has("subfolders", tools.write_file(&w, "a/b/c.md", "# hi", ""), "Created a/b/c.md");
+    check("subfolder file", file.read(file.join(wd, "a/b/c.md")), "# hi");
+    has("double escaped", tools.write_file(&w, "esc.py", "x = 1\\nprint(x)\\nprint(2)", ""), "3 lines");
+    check("unescaped", file.read(file.join(wd, "esc.py")), "x = 1\nprint(x)\nprint(2)");
+    tools.write_file(&w, "one.py", "for i in range(3):\\n    print(i)", "");
+    check("one escaped break", file.read(file.join(wd, "one.py")), "for i in range(3):\n    print(i)");
+    tools.write_file(&w, "str.py", "print(\"a\\nb\")", "");
+    check("real backslash n kept", file.read(file.join(wd, "str.py")), "print(\"a\\nb\")");
+    has("dotdot", tools.write_file(&w, "../evil.txt", "x", ""), "leaves the shared folder");
+    has("dotdot deep", tools.write_file(&w, "a/../../evil.txt", "x", ""), "leaves the shared folder");
+    if (win) { has("absolute out", tools.write_file(&w, "C:/Windows/Temp/strata_evil.txt", "x", ""), "outside the shared folder"); }
+    else { has("absolute out", tools.write_file(&w, "/tmp/strata_evil.txt", "x", ""), "outside the shared folder"); }
+    has("git", tools.write_file(&w, ".git/config", "x", ""), "not written");
+    has("folder", tools.write_file(&w, "a", "x", ""), "is a folder");
+    has("bad mode", tools.write_file(&w, "z.txt", "x", "delete"), "mode is create");
+    // edit_file
+    tools.write_file(&w, "code.py", "def f():\n    return 1\n\ndef g():\n    return 1\n", "");
+    has("edit ambiguous", tools.edit_file(&w, "code.py", "return 1", "return 2"), "appears 2 times");
+    has("edit", tools.edit_file(&w, "code.py", "def g():\n    return 1", "def g():\n    return 2"), "Edited code.py at line 4: 2 lines replaced by 2");
+    check("edited", file.read(file.join(wd, "code.py")), "def f():\n    return 1\n\ndef g():\n    return 2\n");
+    has("edit missing", tools.edit_file(&w, "code.py", "return 3", "x"), "is not in code.py");
+    has("edit trims", tools.edit_file(&w, "code.py", "  def f():  ", "def h():"), "Edited code.py at line 1");
+    has("edit no file", tools.edit_file(&w, "nope.py", "a", "b"), "does not exist; use write_file");
+    file.write(file.join(wd, "win.txt"), "a\r\nb\r\nc\r\n");
+    has("edit crlf", tools.edit_file(&w, "win.txt", "a\nb", "A\nB"), "Edited win.txt");
+    check("crlf kept", file.read(file.join(wd, "win.txt")), "A\r\nB\r\nc\r\n");
+    has("edit delete", tools.edit_file(&w, "win.txt", "c\r\n", ""), "Edited win.txt");
+    tools.write_file(&w, "app.py", "a = 1\n", "");
+    has("edit empty find appends", tools.edit_file(&w, "app.py", "", "b = 2\n"), "Added 6 bytes to app.py");
+    check("appended by edit", file.read(file.join(wd, "app.py")), "a = 1\nb = 2\n");
+    has("edit whole file again", tools.edit_file(&w, "app.py", "", "a = 1\nb = 2\nc = 3\n"), "Added");
+    check("no duplicate", file.read(file.join(wd, "app.py")), "a = 1\nb = 2\nc = 3\n");
+    has("edit whole file, leading break", tools.edit_file(&w, "app.py", "", "\na = 1\nb = 2\nc = 3\nd = 4\n"), "Added");
+    check("still no duplicate", file.read(file.join(wd, "app.py")), "a = 1\nb = 2\nc = 3\nd = 4\n");
+    if (!tools.write_intent(&w, "In hello.py, change the greeting to Howdy.")) { io.println("FAIL intent change"); fails++; }
+    if (!tools.write_intent(&w, "Create a file called shopping.txt with 5 groceries")) { io.println("FAIL intent create"); fails++; }
+    if (!tools.write_intent(&w, "Write a Python script that prints hi")) { io.println("FAIL intent script"); fails++; }
+    if (tools.write_intent(&w, "How do I change hello.py?")) { io.println("FAIL intent how"); fails++; }
+    if (tools.write_intent(&w, "What is in README.md?")) { io.println("FAIL intent question"); fails++; }
+    if (tools.write_intent(&w, "Make me a sandwich")) { io.println("FAIL intent no file"); fails++; }
+    if (tools.write_intent(&dc, "Create notes.txt")) { io.println("FAIL intent write off"); fails++; }
+    if (tools.write_intent(&w, "Fix https://example.com/page.html for me")) { io.println("FAIL intent url"); fails++; }
+    check("whole replace", tools.whole_file_target("Replace hello.py with a script that prints 1 to 3."), "hello.py");
+    check("whole rewrite", tools.whole_file_target("rewrite the file notes/todo.md as a table"), "notes/todo.md");
+    check("an edit, not whole", tools.whole_file_target("In hello.py, replace Hello with Howdy"), "");
+    has("edit outside", tools.edit_file(&w, "../x.txt", "a", "b"), "leaves the shared folder");
+    has("write in names", tools.summary(&w), "write_file, edit_file");
+    let ro: ToolCfg = tools.parse("files", wd).value();
+    has("off by default", tools.run(&ro, &tk, "write_file", json.parse("{\"path\": \"x.txt\", \"content\": \"x\"}")), "there is no tool called write_file");
     has("local blocked", tools.fetch_url(&c, &tk, "http://127.0.0.1:11434/api/tags"), "not fetched");
     has("lan blocked", tools.fetch_url(&c, &tk, "http://192.168.1.1/"), "not fetched");
     has("scheme", tools.fetch_url(&c, &tk, "file:///C:/Windows/win.ini"), "only http");

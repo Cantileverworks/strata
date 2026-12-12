@@ -9,6 +9,7 @@
 //   files  list_files(path), read_file(path)           read-only, inside the shared folders
 //   web    fetch_url(url)                              http/https, the page as text
 //   files or web: read_part(page, part), search_page(page, words)   long pages, stored in parts
+//   write  write_file(path, content, mode), edit_file(path, find, replace)   inside the shared folders; backups kept
 //   code   run_code(language, code)                    Python or the shell; killed after 30 s
 //
 // The terminal chat and the browser chat use them; API requests opt in with
@@ -36,6 +37,7 @@ struct ToolCfg {
     clock: bool;
     text: bool;
     files: bool;
+    write: bool;
     web: bool;
     code: bool;
     roots: []string;     // folders the file tools may read (canonical paths)
@@ -58,7 +60,7 @@ fn parse(list: string, dirs: string): Result[ToolCfg] {
     let c = ToolCfg {};
     let l = list.lower().trim();
     if (l == "" || l == "default") { l = "calc,time,text,files"; }
-    if (l == "all") { l = "calc,time,text,files,web,code"; }
+    if (l == "all") { l = "calc,time,text,files,write,web,code"; }
     if (l != "none") {
         for (p in l.split(",")) {
             let n = p.trim();
@@ -66,12 +68,13 @@ fn parse(list: string, dirs: string): Result[ToolCfg] {
             else if (n == "time" || n == "clock" || n == "date") { c.clock = true; }
             else if (n == "files" || n == "file" || n == "fs") { c.files = true; }
             else if (n == "text" || n == "count") { c.text = true; }
+            else if (n == "write" || n == "edit") { c.write = true; }
             else if (n == "web" || n == "fetch" || n == "http") { c.web = true; }
             else if (n == "code" || n == "run" || n == "python" || n == "shell") { c.code = true; }
-            else if (n != "") { return err("unknown tool '" + n + "' (calc, time, text, files, web, code; or default, all, none)"); }
+            else if (n != "") { return err("unknown tool '" + n + "' (calc, time, text, files, write, web, code; or default, all, none)"); }
         }
     }
-    if (c.files || c.code) {
+    if (c.files || c.write || c.code) {
         let ds = dirs;
         if (ds.trim() == "") { ds = os.cwd(); }
         for (d in ds.split(",")) {
@@ -90,6 +93,7 @@ fn names(c: *ToolCfg): []string {
     if (c.clock) { n.push("get_time"); n.push("date_calc"); }
     if (c.text) { n.push("count_text"); }
     if (c.files) { n.push("list_files"); n.push("read_file"); }
+    if (c.write) { n.push("write_file"); n.push("edit_file"); }
     if (c.web) { n.push("fetch_url"); n.push("web_search"); n.push("wikipedia"); n.push("weather"); }
     if (c.files || c.web) { n.push("read_part"); n.push("search_page"); }
     if (c.code) { n.push("run_code"); }
@@ -106,7 +110,7 @@ fn summary(c: *ToolCfg): string {
     if (len(n) == 0) { return "none"; }
     let s = "";
     for (i, len(n)) { if (i > 0) { s += ", "; } s += n[i]; }
-    if ((c.files || c.code) && len(c.roots) > 0) {
+    if ((c.files || c.write || c.code) && len(c.roots) > 0) {
         s += " (folder: ";
         for (i, len(c.roots)) { if (i > 0) { s += ", "; } s += c.roots[i]; }
         s += ")";
@@ -152,6 +156,12 @@ fn defs(c: *ToolCfg): Json {
         a.push(def("read_file", "Read a text file from the shared folder. A long file is stored as a page in parts: you get the first part and an outline, and read_part gives the others.",
             "{\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"a file relative to the shared folder\"}}, \"required\": [\"path\"]}"));
     }
+    if (c.write) {
+        a.push(def("write_file", "Create a text file in the shared folder (folders are made as needed). An existing file is only replaced with mode overwrite, or added to with mode append; the old version is kept as a backup.",
+            "{\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"a file relative to the shared folder, such as notes/todo.txt\"}, \"content\": {\"type\": \"string\", \"description\": \"the whole text of the file\"}, \"mode\": {\"enum\": [\"create\", \"overwrite\", \"append\"], \"description\": \"create (the default) fails if the file exists\"}}, \"required\": [\"path\", \"content\"]}"));
+        a.push(def("edit_file", "Change part of a text file in the shared folder: replace one exact piece of its text (it must appear once) with new text. Read the file first to copy the text exactly.",
+            "{\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"find\": {\"type\": \"string\", \"description\": \"the exact text to replace, as it is in the file\"}, \"replace\": {\"type\": \"string\", \"description\": \"the new text (empty to delete)\"}}, \"required\": [\"path\", \"find\", \"replace\"]}"));
+    }
     if (c.web) {
         a.push(def("fetch_url", "Fetch a web page (http or https) and return its text. A long page is stored whole, in parts: you get the first part and an outline, and read_part gives the others.",
             "{\"type\": \"object\", \"properties\": {\"url\": {\"type\": \"string\"}}, \"required\": [\"url\"]}"));
@@ -188,6 +198,7 @@ fn hint(names: []string): string {
     if (names.contains("count_text")) { uses.push("counting letters or words"); }
     if (names.contains("web_search")) { uses.push("news, recent events and facts you are not sure of"); }
     if (names.contains("weather")) { uses.push("the weather"); }
+    if (names.contains("write_file")) { uses.push("making or changing a file"); }
     if (names.contains("run_code")) { uses.push("running code"); }
     if (len(uses) > 0) {
         s += " (";
@@ -222,6 +233,14 @@ fn run(c: *ToolCfg, tk: *Tokenizer, name: string, args: Json): string {
     if (name == "web_search") { return web_search(arg(args, "query")); }
     if (name == "wikipedia") { return wikipedia(c, tk, arg(args, "topic")); }
     if (name == "weather") { return weather(arg(args, "place")); }
+    if (name == "write_file") { return write_file(c, arg(args, "path"), arg(args, "content"), arg(args, "mode")); }
+    if (name == "edit_file") {
+        let rp = arg(args, "replace");
+        if (!args.has("replace") && args.has("new")) { rp = arg(args, "new"); }
+        let fd = arg(args, "find");
+        if (fd == "" && args.has("old")) { fd = arg(args, "old"); }
+        return edit_file(c, arg(args, "path"), fd, rp);
+    }
     if (name == "list_files") { return list_files(c, arg(args, "path")); }
     if (name == "read_file") { return read_file(c, tk, arg(args, "path")); }
     if (name == "fetch_url") { return fetch_url(c, tk, arg(args, "url")); }
@@ -576,6 +595,63 @@ fn named_targets(c: *ToolCfg, text: string): Json {
         out.push(call);
     }
     return out;
+}
+
+// A message asking to make or change a file it names (or "a file"): true when
+// the write tools are on. Questions about how to do it are not requests.
+fn write_intent(c: *ToolCfg, text: string): bool {
+    if (!c.write) { return false; }
+    let low = " " + text.lower().replace("\n", " ").replace(",", " ").replace(".", " . ").replace("?", " ? ") + " ";
+    for (q in [" how do i ", " how can i ", " how to ", " how would ", " how should ", " explain ", " what is ", " what does ", " why ", " should i "]) {
+        if (low.contains(q)) { return false; }
+    }
+    let verb = false;
+    for (v in [" create ", " write ", " make ", " save ", " add ", " append ", " change ", " edit ", " replace ", " update ", " insert ", " put ", " fix ", " modify ", " overwrite ", " rewrite ", " rename ", " remove ", " delete ", " set "]) {
+        if (low.contains(v)) { verb = true; }
+    }
+    if (!verb) { return false; }
+    if (low.contains(" file ") || low.contains(" file ? ") || low.contains(" script ")) { return true; }
+    // a file name: a word with a short extension, not a web address
+    for (w0 in text.replace("\n", " ").replace("`", " ").replace("\"", " ").replace("'", " ").replace(",", " ").split(" ")) {
+        let w = w0.trim();
+        while (w.ends_with(".") || w.ends_with(":") || w.ends_with("?") || w.ends_with("!")) { w = w.substring(0, len(w) - 1); }
+        if (w.contains("://") || len(w) < 3) { continue; }
+        let dot = w.last_index_of(".");
+        if (dot <= 0 || dot == len(w) - 1) { continue; }
+        let ext = w.substring(dot + 1, -1);
+        if (len(ext) > 6) { continue; }
+        let ok_ext = true;
+        let letter = false;
+        for (i, len(ext)) {
+            let ch = ext[i];
+            if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) { letter = true; }
+            else if (!(ch >= '0' && ch <= '9')) { ok_ext = false; }
+        }
+        if (ok_ext && letter) { return true; }
+    }
+    return false;
+}
+
+// The file a message asks to replace or rewrite as a whole ("replace notes.txt
+// with ...", "rewrite app.py", "overwrite x.md"), or "": its old text need not be
+// read first (a model shown it tends to write it back).
+fn whole_file_target(text: string): string {
+    let words: []string;
+    for (w0 in text.replace("\n", " ").replace("`", " ").replace("\"", " ").replace(",", " ").split(" ")) {
+        let w = w0.trim();
+        while (w.ends_with(".") || w.ends_with(":") || w.ends_with("?") || w.ends_with("!")) { w = w.substring(0, len(w) - 1); }
+        if (w != "") { words.push(w); }
+    }
+    for (i, len(words)) {
+        let lw = words[i].lower();
+        if (lw == "replace" || lw == "rewrite" || lw == "overwrite" || lw == "recreate") {
+            // the file right after the verb (maybe after "the file" or "the contents of")
+            let k = i + 1;
+            while (k < len(words) && (words[k].lower() == "the" || words[k].lower() == "file" || words[k].lower() == "contents" || words[k].lower() == "content" || words[k].lower() == "of" || words[k].lower() == "whole" || words[k].lower() == "entire")) { k++; }
+            if (k < len(words) && words[k].contains(".") && !words[k].contains("://")) { return words[k]; }
+        }
+    }
+    return "";
 }
 
 // The path as the model should write it: relative to its shared folder.
@@ -2043,6 +2119,209 @@ fn weather(place: string): string {
             out += f", {ppi}% chance of rain or snow";
         }
     }
+    return out;
+}
+
+// ---- write_file, edit_file ----
+//
+// Only inside the shared folders, never in a .git folder, at most 2 MB. A file
+// is not replaced unless the model asks for it (mode overwrite), and whatever
+// a write or an edit replaces is first saved in the temp folder
+// (strata_backups), so a bad edit can be undone. The terminal chat asks first.
+
+let const WRITE_MAX: int = 2097152;
+
+priv fn parent_of(p: string): string {
+    let a = p.last_index_of("/");
+    let b = p.last_index_of("\\");
+    if (b > a) { a = b; }
+    if (a <= 0) { return ""; }
+    return p.substring(0, a);
+}
+
+// Where a write to p0 goes: a full path inside a shared folder, or an error.
+// The file and its folders need not exist yet.
+priv fn write_target(c: *ToolCfg, p0: string): Result[string] {
+    if (len(c.roots) == 0) { return err("no folder is shared"); }
+    let p = p0.trim().replace("\\", "/");
+    if (p == "" || p.ends_with("/")) { return err("give a file name, such as notes/todo.txt"); }
+    for (part in p.split("/")) {
+        if (part == "..") { return err(p0 + " leaves the shared folder (no .. in paths)"); }
+        if (part.lower() == ".git") { return err("files in .git are not written"); }
+    }
+    let cand = p;
+    if (!is_absolute(p)) { cand = file.join(c.roots[0], p); }
+    if (file.isdir(cand) == 1) { return err(p0 + " is a folder"); }
+    if (file.isfile(cand) == 1) {
+        // an existing file (or a link to one): where it really is
+        let real: string = st_realpath(cand);
+        for (r in c.roots) { if (same_or_under(real, r)) { return ok(real); } }
+        return err(p0 + " is outside the shared folder (" + c.roots[0] + ")");
+    }
+    // a new file: the deepest folder that exists must be inside a shared one
+    let dir = parent_of(cand);
+    while (dir != "" && file.isdir(dir) == 0) { dir = parent_of(dir); }
+    if (dir == "") { return err("no such folder for " + p0); }
+    let real: string = st_realpath(dir);
+    let inside = false;
+    for (r in c.roots) { if (same_or_under(real, r)) { inside = true; } }
+    if (!inside) { return err(p0 + " is outside the shared folder (" + c.roots[0] + ")"); }
+    let rest = cand.substring(len(dir), -1);
+    return ok(real + rest);
+}
+
+// Makes the folders a new file needs, inside a shared one.
+priv fn make_dirs(full: string): bool {
+    let dir = parent_of(full);
+    if (dir == "" || file.isdir(dir) == 1) { return true; }
+    if (!make_dirs(dir)) { return false; }
+    file.mkdir(dir);
+    return file.isdir(dir) == 1;
+}
+
+// A copy of what is about to be replaced; its path, or "".
+priv fn backup(full: string): string {
+    let d = file.join(os.tempdir(), "strata_backups");
+    if (file.isdir(d) == 0) { file.mkdir(d); }
+    let base = full.replace("\\", "/");
+    let k = base.last_index_of("/");
+    if (k >= 0) { base = base.substring(k + 1, -1); }
+    let b = file.join(d, time.format("%Y%m%d-%H%M%S") + f"_{st_next_id()}_" + base);
+    if (file.write(b, file.read(full)) == 0) { return ""; }
+    return b;
+}
+
+priv fn line_count(s: string): int {
+    if (s == "") { return 0; }
+    let n = 1;
+    for (i, len(s)) { if (s[i] == '\n') { n++; } }
+    if (s.ends_with("\n")) { n--; }
+    return n;
+}
+
+// Text a model escaped twice (a literal \n for every line break): unescaped.
+priv fn unescape_twice(s: string): string {
+    if (s.contains("\n")) { return s; }
+    let n = 0;
+    let at = s.index_of("\\n", 0);
+    while (at >= 0) { n++; at = s.index_of("\\n", at + 2); }
+    // one \n: only when code follows it (an indented line), not "a\nb" in a string
+    if (n < 2) {
+        let k = s.index_of("\\n", 0);
+        if (n == 0 || k + 2 >= len(s) || (s[k + 2] != ' ' && s[k + 2] != '\t')) { return s; }
+    }
+    return s.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", "\t").replace("\\\"", "\"");
+}
+
+priv fn ask_user(c: *ToolCfg, title: string, body: string, question: string): bool {
+    if (!c.confirm) { return true; }
+    let shown_body = body;
+    let lines = body.split("\n");
+    if (len(lines) > 40) {
+        shown_body = "";
+        for (i, 40) { shown_body += lines[i] + "\n"; }
+        shown_body += f"... {len(lines) - 40} more lines";
+    }
+    io.println(term_box(title, shown_body));
+    io.print(question + " [y/N] ");
+    io.flush();
+    let a = io.readln().trim().lower();
+    return a == "y" || a == "yes";
+}
+
+fn write_file(c: *ToolCfg, path: string, content0: string, mode0: string): string {
+    let mode = mode0.trim().lower();
+    if (mode == "" || mode == "new" || mode == "write") { mode = "create"; }
+    if (mode == "replace" || mode == "overwrite_file" || mode == "w") { mode = "overwrite"; }
+    if (mode == "a") { mode = "append"; }
+    if (mode != "create" && mode != "overwrite" && mode != "append") { return "error: mode is create, overwrite or append"; }
+    let tr = write_target(c, path);
+    if (!tr.ok()) { return "error: " + tr.error(); }
+    let full = tr.value();
+    let content = unescape_twice(content0);
+    if (len(content) > WRITE_MAX) { return "error: the content is over 2 MB"; }
+    let exists = file.isfile(full) == 1;
+    let name = path.trim().replace("\\", "/");
+    if (exists && mode == "create") {
+        return "error: " + name + " already exists (" + size_text(file.size(full)) + "). Call write_file again with mode overwrite to replace it or append to add to it, or use edit_file to change part of it.";
+    }
+    let verb = "Write";
+    if (mode == "append" && exists) { verb = "Append"; }
+    if (mode == "overwrite" && exists) { verb = "Replace"; }
+    if (!ask_user(c, name, content, verb + " " + name + "?")) { return "the user chose not to write " + name; }
+    if (!make_dirs(full)) { return "error: cannot make the folders for " + name; }
+    let saved = "";
+    if (exists && mode == "overwrite") { saved = backup(full); }
+    let data = content;
+    if (mode == "append" && exists) {
+        let old = file.read(full);
+        if (old != "" && !old.ends_with("\n") && content != "" && !content.starts_with("\n")) { data = old + "\n" + content; }
+        else { data = old + content; }
+    }
+    if (file.write(full, data) == 0) { return "error: cannot write " + name; }
+    let out = "";
+    if (mode == "append" && exists) { out = f"Added {len(content)} bytes to " + name + f" (now {size_text(len(data))}, {line_count(data)} lines)"; }
+    else if (exists) { out = "Replaced " + name + f" ({size_text(len(data))}, {line_count(data)} lines)"; }
+    else { out = "Created " + name + f" ({size_text(len(data))}, {line_count(data)} lines)"; }
+    if (saved != "") { out += "; the old version is saved at " + saved; }
+    return out;
+}
+
+fn edit_file(c: *ToolCfg, path: string, find0: string, replace0: string): string {
+    let tr = write_target(c, path);
+    if (!tr.ok()) { return "error: " + tr.error(); }
+    let full = tr.value();
+    let name = path.trim().replace("\\", "/");
+    if (file.isfile(full) == 0) { return "error: " + name + " does not exist; use write_file to create it"; }
+    let find = unescape_twice(find0);
+    let repl = unescape_twice(replace0);
+    let old = file.read(full);
+    if (old.contains("\x00")) { return "error: " + name + " is not a text file"; }
+    if (find == "") {
+        // nothing to find: models mean "add this"; the whole file again means "replace it"
+        if (repl == "") { return "error: give the exact text to replace (find)"; }
+        let norm_old = old.replace("\r\n", "\n");
+        while (len(norm_old) > 0 && (norm_old.ends_with("\n") || norm_old.ends_with(" "))) { norm_old = norm_old.substring(0, len(norm_old) - 1); }
+        let norm_new = repl.replace("\r\n", "\n");
+        while (norm_new.starts_with("\n") || norm_new.starts_with(" ")) { norm_new = norm_new.substring(1, -1); }
+        if (norm_old != "" && norm_new.starts_with(norm_old)) {
+            let added = norm_new.substring(len(norm_old), -1);
+            if (added.trim() == "") { return "error: that is the file as it is; nothing to change"; }
+            while (added.starts_with("\n")) { added = added.substring(1, -1); }
+            return write_file(c, path, added, "append");
+        }
+        return write_file(c, path, repl, "append");
+    }
+    // a file with Windows line breaks, text given with plain ones
+    let crlf = old.contains("\r\n");
+    let f = find;
+    let r = repl;
+    if (crlf && !f.contains("\r\n") && f.contains("\n")) { f = f.replace("\n", "\r\n"); r = r.replace("\r\n", "\n").replace("\n", "\r\n"); }
+    let n = 0;
+    let at = old.index_of(f, 0);
+    let first = at;
+    while (at >= 0) { n++; at = old.index_of(f, at + len(f)); }
+    if (n == 0 && f.trim() != f) {
+        // spaces at the ends the model added or dropped
+        f = f.trim();
+        first = old.index_of(f, 0);
+        at = first;
+        while (at >= 0) { n++; at = old.index_of(f, at + len(f)); }
+        if (n > 0) { r = r.trim(); }
+    }
+    if (n == 0) { return "error: the text to replace is not in " + name + ". Read the file with read_file and copy the exact text, spaces included."; }
+    if (n > 1) { return "error: that text appears " + f"{n}" + " times in " + name + ". Include more of the text around it, so it matches once."; }
+    let line = 1;
+    for (i, first) { if (old[i] == '\n') { line++; } }
+    let data = old.substring(0, first) + r + old.substring(first + len(f), -1);
+    if (len(data) > WRITE_MAX) { return "error: the file would be over 2 MB"; }
+    if (!ask_user(c, name + f", line {line}", "- " + find.replace("\n", "\n- ") + "\n+ " + repl.replace("\n", "\n+ "), "Make this change to " + name + "?")) {
+        return "the user chose not to change " + name;
+    }
+    let saved = backup(full);
+    if (file.write(full, data) == 0) { return "error: cannot write " + name; }
+    let out = "Edited " + name + f" at line {line}: {line_count(f)} lines replaced by {line_count(r)}";
+    if (saved != "") { out += "; the old version is saved at " + saved; }
     return out;
 }
 

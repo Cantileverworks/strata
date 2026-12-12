@@ -98,6 +98,7 @@ This happens in the browser chat and the API.
 | `date_calc` | the weekday of a date, a date plus days, weeks, months or years, the days between two dates; knows holidays such as Christmas | yes |
 | `count_text` | characters, letters, words and lines; how often a letter or word appears and where; a word spelled out letter by letter | yes |
 | `list_files`, `read_file` | list a folder and read text files, read-only, inside the shared folder | yes |
+| `write_file`, `edit_file` | create a text file (or replace or add to one when asked), or replace one exact piece of a file's text; inside the shared folder | no: `--tools all` or `--tools ...,write` |
 | `fetch_url` | fetch a web page over http or https and return its text | no: `--tools all` or `--tools ...,web` |
 | `web_search` | the top web results with links and snippets (DuckDuckGo; Bing when DuckDuckGo refuses) | with web |
 | `wikipedia` | a Wikipedia article, stored in parts like a long page | with web |
@@ -145,7 +146,9 @@ A part's attention cache can't be reused at a different place in the conversatio
 
 What each tool may reach:
 
-- **Files.** The file tools read only inside `--tools-dir`, which is the current folder by default. Links are followed before the check, so a link can't lead outside the folder. They never write or delete anything.
+- **Files.** The file tools read only inside `--tools-dir`, which is the current folder by default. Links are followed before the check, so a link can't lead outside the folder. `list_files` and `read_file` never write or delete anything.
+- **Writing.** `write_file` and `edit_file` are off unless you turn them on (`write`). They write only inside `--tools-dir`: no `..`, nothing outside it by absolute path or link, nothing in `.git`, and at most 2 MB per file. They never delete files. An existing file is replaced only when the model asks for `overwrite`. Whatever a write or an edit replaces is first copied to `strata_backups` in the temp folder, and the result tells the model (and you) where. In the terminal chat each write or edit is shown and runs only after you answer y. In `serve`, turning `write` on is the permission, so point `--tools-dir` at a folder you are happy for the model to change.
+- **Asked to write, it writes.** When a message asks to create, change or save a file (not "how do I..."), the reply begins with a `write_file` or `edit_file` call, so a small model writes the file instead of pasting code into the chat. "Replace X with..." makes it write the whole file fresh: X is not read first, so the model does not copy the old contents back.
 - **Web services.** `web_search`, `wikipedia` and `weather` send the search words, topic or place to DuckDuckGo or Bing, Wikipedia and Open-Meteo. None of them needs an account or a key. Nothing else from the conversation is sent.
 - **Web.** `fetch_url` refuses `localhost`, `127.x`, `10.x`, `192.168.x`, `172.16–31.x` and `169.254.x` addresses, so a model can't reach your router or local services. The check is on the address as written; redirects are followed.
 - **Code.** `run_code` can do anything you can, so it is off unless you turn it on. In the terminal chat it shows the code and asks before running it. In `serve`, turning it on is the permission. It runs in the shared folder and is killed after 30 seconds, along with anything it started.
