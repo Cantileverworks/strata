@@ -24,6 +24,7 @@
 #else
 #include <pthread.h>
 #include <unistd.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -2581,6 +2582,259 @@ int st_utc_offset_min(void) {
     int d = (lt.tm_yday - gt.tm_yday);
     if (d > 1) d = -1; else if (d < -1) d = 1;   /* across a year boundary */
     return d * 1440 + (lt.tm_hour - gt.tm_hour) * 60 + (lt.tm_min - gt.tm_min);
+}
+
+/* ---- MCP stdio processes --------------------------------------------------- */
+#define ST_MCP_MAX 16
+#define ST_MCP_LINE (2 * 1024 * 1024)
+
+typedef struct {
+    int used;
+    int alive;
+#ifdef _WIN32
+    HANDLE proc;
+    HANDLE in_wr;
+    HANDLE out_rd;
+    HANDLE job;
+#else
+    pid_t pid;
+    int in_wr;
+    int out_rd;
+#endif
+    char* buf;
+    size_t len;
+    size_t cap;
+} StMcp;
+
+static StMcp g_mcp[ST_MCP_MAX];
+static char* g_mcp_line;
+
+static void st_mcp_free_slot(StMcp* p) {
+#ifdef _WIN32
+    if (p->in_wr) { CloseHandle(p->in_wr); p->in_wr = NULL; }
+    if (p->out_rd) { CloseHandle(p->out_rd); p->out_rd = NULL; }
+    if (p->proc) {
+        TerminateProcess(p->proc, 1);
+        CloseHandle(p->proc);
+        p->proc = NULL;
+    }
+    if (p->job) { CloseHandle(p->job); p->job = NULL; }   /* KILL_ON_JOB_CLOSE takes the children */
+#else
+    if (p->in_wr >= 0) { close(p->in_wr); p->in_wr = -1; }
+    if (p->out_rd >= 0) { close(p->out_rd); p->out_rd = -1; }
+    if (p->pid > 0) {
+        kill(-p->pid, SIGKILL);
+        waitpid(p->pid, NULL, 0);
+        p->pid = 0;
+    }
+#endif
+    free(p->buf);
+    memset(p, 0, sizeof *p);
+#ifndef _WIN32
+    p->in_wr = -1;
+    p->out_rd = -1;
+#endif
+}
+
+static int st_mcp_append(StMcp* p, const char* s, size_t n) {
+    if (p->len + n > 4 * 1024 * 1024) {
+        size_t drop = p->len / 2;
+        memmove(p->buf, p->buf + drop, p->len - drop);
+        p->len -= drop;
+    }
+    if (p->len + n + 1 > p->cap) {
+        size_t cap = p->cap ? p->cap * 2 : 8192;
+        while (cap < p->len + n + 1) cap *= 2;
+        char* b = (char*)realloc(p->buf, cap);
+        if (!b) return 0;
+        p->buf = b;
+        p->cap = cap;
+    }
+    memcpy(p->buf + p->len, s, n);
+    p->len += n;
+    return 1;
+}
+
+int st_mcp_start(const char* cmdline, const char* cwd) {
+    if (!cmdline || !cmdline[0]) return 0;
+    int slot = -1;
+    for (int i = 0; i < ST_MCP_MAX; i++) {
+        if (!g_mcp[i].used || !g_mcp[i].alive) { slot = i; break; }
+    }
+    if (slot < 0) return 0;
+    if (g_mcp[slot].used) st_mcp_free_slot(&g_mcp[slot]);
+    StMcp* p = &g_mcp[slot];
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof sa);
+    sa.nLength = sizeof sa;
+    sa.bInheritHandle = TRUE;
+    HANDLE in_rd = NULL, in_wr = NULL, out_rd = NULL, out_wr = NULL;
+    if (!CreatePipe(&in_rd, &in_wr, &sa, 0)) return 0;
+    if (!CreatePipe(&out_rd, &out_wr, &sa, 0)) {
+        CloseHandle(in_rd); CloseHandle(in_wr); return 0;
+    }
+    SetHandleInformation(in_wr, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(out_rd, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+    STARTUPINFOA si;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = in_rd;
+    si.hStdOutput = out_wr;
+    si.hStdError = (nul != INVALID_HANDLE_VALUE) ? nul : out_wr;
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof pi);
+    HANDLE job = CreateJobObjectA(NULL, NULL);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li;
+    memset(&li, 0, sizeof li);
+    li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li);
+    char* cl = _strdup(cmdline);
+    BOOL ok = CreateProcessA(NULL, cl, NULL, NULL, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL,
+                             cwd && cwd[0] ? cwd : NULL, &si, &pi);
+    free(cl);
+    CloseHandle(in_rd);
+    CloseHandle(out_wr);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (!ok) {
+        CloseHandle(in_wr); CloseHandle(out_rd); CloseHandle(job);
+        return 0;
+    }
+    AssignProcessToJobObject(job, pi.hProcess);
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+    p->used = 1;
+    p->alive = 1;
+    p->proc = pi.hProcess;
+    p->in_wr = in_wr;
+    p->out_rd = out_rd;
+    p->job = job;
+#else
+    int in_pipe[2], out_pipe[2];
+    if (pipe(in_pipe) != 0) return 0;
+    if (pipe(out_pipe) != 0) { close(in_pipe[0]); close(in_pipe[1]); return 0; }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(in_pipe[0]); close(in_pipe[1]); close(out_pipe[0]); close(out_pipe[1]);
+        return 0;
+    }
+    if (pid == 0) {
+        setpgid(0, 0);
+        dup2(in_pipe[0], 0);
+        dup2(out_pipe[1], 1);
+        int nul = open("/dev/null", O_WRONLY);
+        if (nul >= 0) dup2(nul, 2);
+        close(in_pipe[0]); close(in_pipe[1]); close(out_pipe[0]); close(out_pipe[1]);
+        if (cwd && cwd[0] && chdir(cwd) != 0) _exit(126);
+        execl("/bin/sh", "sh", "-c", cmdline, (char*)NULL);
+        _exit(127);
+    }
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+    fcntl(out_pipe[0], F_SETFL, fcntl(out_pipe[0], F_GETFL) | O_NONBLOCK);
+    p->used = 1;
+    p->alive = 1;
+    p->pid = pid;
+    p->in_wr = in_pipe[1];
+    p->out_rd = out_pipe[0];
+#endif
+    return slot + 1;
+}
+
+int st_mcp_write(int id, const char* data, int n) {
+    if (id < 1 || id > ST_MCP_MAX || !data || n < 0) return 0;
+    StMcp* p = &g_mcp[id - 1];
+    if (!p->alive) return 0;
+#ifdef _WIN32
+    int left = n;
+    const char* s = data;
+    while (left > 0) {
+        DWORD w = 0;
+        if (!WriteFile(p->in_wr, s, (DWORD)left, &w, NULL) || w == 0) { p->alive = 0; return 0; }
+        s += w;
+        left -= (int)w;
+    }
+    return n;
+#else
+    int left = n;
+    const char* s = data;
+    while (left > 0) {
+        ssize_t w = write(p->in_wr, s, (size_t)left);
+        if (w < 0) { if (errno == EINTR) continue; p->alive = 0; return 0; }
+        s += w;
+        left -= (int)w;
+    }
+    return n;
+#endif
+}
+
+const char* st_mcp_readline(int id, int timeout_ms) {
+    static char empty[] = "";
+    if (id < 1 || id > ST_MCP_MAX) return empty;
+    StMcp* p = &g_mcp[id - 1];
+    if (!p->alive || !p->out_rd) return empty;
+    if (!g_mcp_line) g_mcp_line = (char*)malloc(ST_MCP_LINE);
+    if (!g_mcp_line) return empty;
+    double t0 = st_now_ms();
+    for (;;) {
+        for (size_t i = 0; i < p->len; i++) {
+            if (p->buf[i] != '\n') continue;
+            size_t n = i;
+            if (n > 0 && p->buf[n - 1] == '\r') n--;
+            if (n == 0) {
+                memmove(p->buf, p->buf + i + 1, p->len - (i + 1));
+                p->len -= i + 1;
+                i = (size_t)-1;
+                continue;
+            }
+            if (n >= ST_MCP_LINE) n = ST_MCP_LINE - 1;
+            memcpy(g_mcp_line, p->buf, n);
+            g_mcp_line[n] = 0;
+            memmove(p->buf, p->buf + i + 1, p->len - (i + 1));
+            p->len -= i + 1;
+            return g_mcp_line;
+        }
+        if (timeout_ms > 0 && st_now_ms() - t0 > timeout_ms) return empty;
+#ifdef _WIN32
+        DWORD avail = 0;
+        if (!PeekNamedPipe(p->out_rd, NULL, 0, NULL, &avail, NULL)) { p->alive = 0; return empty; }
+        if (avail == 0) {
+            DWORD code = 0;
+            if (GetExitCodeProcess(p->proc, &code) && code != STILL_ACTIVE) { p->alive = 0; return empty; }
+            Sleep(15);
+            continue;
+        }
+        char tmp[4096];
+        DWORD got = 0;
+        DWORD want = avail < sizeof tmp ? avail : (DWORD)sizeof tmp;
+        if (!ReadFile(p->out_rd, tmp, want, &got, NULL) || got == 0) { p->alive = 0; return empty; }
+        if (!st_mcp_append(p, tmp, got)) { p->alive = 0; return empty; }
+#else
+        char tmp[4096];
+        ssize_t got = read(p->out_rd, tmp, sizeof tmp);
+        if (got > 0) {
+            if (!st_mcp_append(p, tmp, (size_t)got)) { p->alive = 0; return empty; }
+            continue;
+        }
+        if (got == 0) { p->alive = 0; return empty; }
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) { p->alive = 0; return empty; }
+        int status = 0;
+        if (waitpid(p->pid, &status, WNOHANG) == p->pid) { p->alive = 0; p->pid = 0; return empty; }
+        struct timespec ts = { 0, 15 * 1000000 };
+        nanosleep(&ts, NULL);
+#endif
+    }
+}
+
+void st_mcp_kill(int id) {
+    if (id < 1 || id > ST_MCP_MAX) return;
+    if (g_mcp[id - 1].used) st_mcp_free_slot(&g_mcp[id - 1]);
+}
+
+void st_mcp_kill_all(void) {
+    for (int i = 0; i < ST_MCP_MAX; i++) if (g_mcp[i].used) st_mcp_free_slot(&g_mcp[i]);
 }
 
 /* ---- the web chat page that `strata serve` returns at / ---- */

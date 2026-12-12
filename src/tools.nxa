@@ -9,8 +9,10 @@
 //   files  list_files(path), read_file(path)           read-only, inside the shared folders
 //   web    fetch_url(url)                              http/https, the page as text
 //   files or web: read_part(page, part), search_page(page, words)   long pages, stored in parts
-//   write  write_file(path, content, mode), edit_file(path, find, replace)   inside the shared folders; backups kept
-//   code   run_code(language, code)                    Python or the shell; killed after 30 s
+//   write  write_file, edit_file, make_folder, delete_file, rename_file   inside the shared folders; backups kept
+//   code   run_code(language, code), terminal(command) Python or the shell (30 s); a terminal command (2 min, folder remembered)
+//   ssh    ssh(target, command, port, key)             OpenSSH, key or agent, no password prompt
+//   mcp    mcp_call(server, tool, arguments)           stdio MCP servers from mcp.json
 //
 // The terminal chat and the browser chat use them; API requests opt in with
 // "strata_tools". Which ones exist is set when Strata starts (--tools).
@@ -24,13 +26,14 @@
 #include <std/network>
 #include "native/strata_native.h"
 #include "tokenizer.nxa"
+#include "mcp.nxa"
 
 let const RUN_TIMEOUT_MS: int = 30000;
 let const RUN_MAX_OUT: int = 16000;
 
 // Runs a Python file the way a notebook cell runs: when the last line is a bare
 // expression, its value is printed (models often end with fibonacci(30) and no print).
-let const PY_RUNNER: string = "import ast, sys\np = sys.argv[1]\nsys.argv = [p]\nsrc = open(p, encoding=\"utf-8\").read()\ng = {\"__name__\": \"__main__\", \"__file__\": p}\nt = ast.parse(src, p)\nlast = None\nif t.body and isinstance(t.body[-1], ast.Expr):\n    last = ast.Expression(t.body.pop().value)\nexec(compile(t, p, \"exec\"), g)\nif last is not None:\n    v = eval(compile(last, p, \"eval\"), g)\n    if v is not None:\n        print(repr(v))\n";
+let const PY_RUNNER: string = "import ast, os, sys\np = sys.argv[1]\nsys.argv = [p]\nsys.path[0] = os.getcwd()\nsrc = open(p, encoding=\"utf-8\").read()\ng = {\"__name__\": \"__main__\", \"__file__\": p}\nt = ast.parse(src, p)\nlast = None\nif t.body and isinstance(t.body[-1], ast.Expr):\n    last = ast.Expression(t.body.pop().value)\nexec(compile(t, p, \"exec\"), g)\nif last is not None:\n    v = eval(compile(last, p, \"eval\"), g)\n    if v is not None:\n        print(repr(v))\n";
 
 struct ToolCfg {
     calc: bool;
@@ -40,11 +43,16 @@ struct ToolCfg {
     write: bool;
     web: bool;
     code: bool;
+    ssh: bool;
+    mcp: bool;
+    shell_cwd: string;   // folder the terminal tool is in (empty: the shared folder)
+    mcp_path: string;    // --mcp file; empty looks in the usual places
     roots: []string;     // folders the file tools may read (canonical paths)
     read_roots: []string;   // folders the user allowed for reading only, while Strata runs
     cwd: string;         // where relative paths start: the last folder the user allowed, else roots[0]
     asked: []string;     // folders a call was refused for: "r <path>" or "w <path>"; the server asks the user
     confirm: bool;       // ask before running code (the terminal chat)
+    written: []string;   // files written so far (as named), newest last
     part_tokens: int = 800;   // a stored page's part (fit_context sets it)
 }
 
@@ -63,7 +71,7 @@ fn parse(list: string, dirs: string): Result[ToolCfg] {
     let c = ToolCfg {};
     let l = list.lower().trim();
     if (l == "" || l == "default") { l = "calc,time,text,files"; }
-    if (l == "all") { l = "calc,time,text,files,write,web,code"; }
+    if (l == "all") { l = "calc,time,text,files,write,web,code,ssh,mcp"; }
     if (l != "none") {
         for (p in l.split(",")) {
             let n = p.trim();
@@ -73,8 +81,10 @@ fn parse(list: string, dirs: string): Result[ToolCfg] {
             else if (n == "text" || n == "count") { c.text = true; }
             else if (n == "write" || n == "edit") { c.write = true; }
             else if (n == "web" || n == "fetch" || n == "http") { c.web = true; }
-            else if (n == "code" || n == "run" || n == "python" || n == "shell") { c.code = true; }
-            else if (n != "") { return err("unknown tool '" + n + "' (calc, time, text, files, write, web, code; or default, all, none)"); }
+            else if (n == "code" || n == "run" || n == "python" || n == "shell" || n == "terminal") { c.code = true; }
+            else if (n == "ssh") { c.ssh = true; }
+            else if (n == "mcp") { c.mcp = true; }
+            else if (n != "") { return err("unknown tool '" + n + "' (calc, time, text, files, write, web, code, ssh, mcp; or default, all, none)"); }
         }
     }
     if (c.files || c.write || c.code) {
@@ -96,10 +106,12 @@ fn names(c: *ToolCfg): []string {
     if (c.clock) { n.push("get_time"); n.push("date_calc"); }
     if (c.text) { n.push("count_text"); }
     if (c.files) { n.push("list_files"); n.push("read_file"); }
-    if (c.write) { n.push("write_file"); n.push("edit_file"); n.push("make_folder"); }
+    if (c.write) { n.push("write_file"); n.push("edit_file"); n.push("make_folder"); n.push("delete_file"); n.push("rename_file"); }
     if (c.web) { n.push("fetch_url"); n.push("web_search"); n.push("wikipedia"); n.push("weather"); }
     if (c.files || c.web) { n.push("read_part"); n.push("search_page"); }
-    if (c.code) { n.push("run_code"); }
+    if (c.code) { n.push("run_code"); n.push("terminal"); }
+    if (c.ssh) { n.push("ssh"); }
+    if (c.mcp) { n.push("mcp_call"); }
     return n;
 }
 
@@ -166,6 +178,10 @@ fn defs(c: *ToolCfg): Json {
             "{\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"find\": {\"type\": \"string\", \"description\": \"the exact text to replace, as it is in the file\"}, \"replace\": {\"type\": \"string\", \"description\": \"the new text (empty to delete)\"}}, \"required\": [\"path\", \"find\", \"replace\"]}"));
         a.push(def("make_folder", "Make a folder (and the folders above it, as needed).",
             "{\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"the folder, such as notes or src/tests\"}}, \"required\": [\"path\"]}"));
+        a.push(def("delete_file", "Delete one file in the shared folder. A copy is saved first. Folders are not deleted this way.",
+            "{\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"the file, relative to the shared folder\"}}, \"required\": [\"path\"]}"));
+        a.push(def("rename_file", "Rename or move a file inside the shared folder. A bare new name stays in the same folder. Nothing is overwritten.",
+            "{\"type\": \"object\", \"properties\": {\"from\": {\"type\": \"string\", \"description\": \"the file as it is now\"}, \"to\": {\"type\": \"string\", \"description\": \"the new name, or a path inside the shared folder\"}}, \"required\": [\"from\", \"to\"]}"));
     }
     if (c.web) {
         a.push(def("fetch_url", "Fetch a web page (http or https) and return its text. A long page is stored whole, in parts: you get the first part and an outline, and read_part gives the others.",
@@ -184,8 +200,18 @@ fn defs(c: *ToolCfg): Json {
             "{\"type\": \"object\", \"properties\": {\"page\": {\"type\": \"string\", \"description\": \"the page id, such as p1\"}, \"words\": {\"type\": \"string\"}}, \"required\": [\"page\", \"words\"]}"));
     }
     if (c.code) {
-        a.push(def("run_code", "Run a short program and return what it prints. Asked to run code without being given any, write a short program yourself and run it; do not ask the user for it. python is Python 3; shell is PowerShell on Windows and sh elsewhere. It runs in the shared folder and is stopped after 30 seconds.",
+        a.push(def("run_code", "Run a short program and return what it prints. Asked to run code without being given any, write a short program yourself and run it; do not ask the user for it. python is Python 3; shell is PowerShell on Windows and sh elsewhere. It runs in the current folder and is stopped after 30 seconds. To run a file there, use shell: python name.py.",
             "{\"type\": \"object\", \"properties\": {\"language\": {\"enum\": [\"python\", \"shell\"]}, \"code\": {\"type\": \"string\"}}, \"required\": [\"language\", \"code\"]}"));
+        a.push(def("terminal", "Run a command on this computer. PowerShell on Windows, sh elsewhere. Use it when the user asked to build, install, run, or list something here. It starts in the shared folder; cd changes the folder for later terminal calls. Stopped after 2 minutes. For files, prefer write_file, delete_file and rename_file. Do not use it to fetch web pages.",
+            "{\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"description\": \"the command, with full paths\"}}, \"required\": [\"command\"]}"));
+    }
+    if (c.ssh) {
+        a.push(def("ssh", "Run a command on a remote computer over OpenSSH. Login is by key or agent only (no password prompt). Use it only when the user asked you to act on a remote machine. target is user@host, user@host:port, or a host name.",
+            "{\"type\": \"object\", \"properties\": {\"target\": {\"type\": \"string\"}, \"command\": {\"type\": \"string\", \"description\": \"the remote command\"}, \"port\": {\"type\": \"string\", \"description\": \"optional, default 22\"}, \"key\": {\"type\": \"string\", \"description\": \"optional path to a private key\"}}, \"required\": [\"target\", \"command\"]}"));
+    }
+    if (c.mcp) {
+        a.push(def("mcp_call", "Call a tool on a connected MCP server (stdio, from mcp.json). server and tool are the names from the tool list, such as server Roblox_Studio and tool multi_edit. arguments is that tool's JSON object.",
+            "{\"type\": \"object\", \"properties\": {\"server\": {\"type\": \"string\"}, \"tool\": {\"type\": \"string\"}, \"arguments\": {\"type\": \"object\"}}, \"required\": [\"server\", \"tool\"]}"));
     }
     return a;
 }
@@ -204,7 +230,11 @@ fn hint(names: []string): string {
     if (names.contains("web_search")) { uses.push("news, recent events and facts you are not sure of"); }
     if (names.contains("weather")) { uses.push("the weather"); }
     if (names.contains("write_file")) { uses.push("making or changing a file or folder"); }
+    if (names.contains("delete_file")) { uses.push("deleting or renaming a file"); }
     if (names.contains("run_code")) { uses.push("running code"); }
+    if (names.contains("terminal")) { uses.push("a command on this computer"); }
+    if (names.contains("ssh")) { uses.push("a command on a remote computer"); }
+    if (names.contains("mcp_call")) { uses.push("an MCP tool"); }
     if (len(uses) > 0) {
         s += " (";
         for (i, len(uses)) { if (i > 0) { s += ", "; } s += uses[i]; }
@@ -213,7 +243,11 @@ fn hint(names: []string): string {
     s += ", call it instead of answering from memory or saying you cannot.";
     if (names.contains("fetch_url")) { s += " You have live internet access."; }
     if (names.contains("run_code")) { s += " Asked to run code you were not given, write it yourself."; }
+    if (names.contains("delete_file")) { s += " To delete or rename a file, call delete_file or rename_file; do not do it with a script."; }
+    if (names.contains("ssh")) { s += " ssh is only for a remote machine the user asked about; commands on this computer use terminal."; }
+    if (names.contains("mcp_call")) { s += " " + mcp_hint(); }
     if (names.contains("read_part")) { s += " Long pages and files are stored in parts: use search_page and read_part for the rest."; }
+    s += " A request with several steps (do this, then that) is done one call at a time: after each result, make the call for the next step, until every step is done.";
     s += " After a result, tell the user what it shows. To say what tools you have, just list them. Make calls; never show how one would look.";
     return s;
 }
@@ -265,7 +299,7 @@ fn folder_note(c: *ToolCfg): string {
 // answer briefly (a write, a sum, a date), a stored part's worth for those that
 // bring text back (files, pages, searches, code output).
 fn room_needed(c: *ToolCfg, name: string): int {
-    let big = ["read_file", "list_files", "fetch_url", "web_search", "wikipedia", "read_part", "search_page", "run_code", "weather"];
+    let big = ["read_file", "list_files", "fetch_url", "web_search", "wikipedia", "read_part", "search_page", "run_code", "terminal", "ssh", "mcp_call", "weather"];
     if (big.contains(name)) { return c.part_tokens + 256; }
     return 256;
 }
@@ -274,6 +308,98 @@ fn room_needed(c: *ToolCfg, name: string): int {
 // what calls get once the answer has used its tool rounds.
 let const REPEATED: string = "Not run again: this exact call was already made, and its result is above. Answer the user now with what you have.";
 let const NO_MORE: string = "Not run: the tool limit for one answer is reached. Answer the user now with what you have, without calling tools.";
+let const PLACEHOLDER: string = "Not run: an argument stood for a result you did not have yet. Its result is above now: make this call again with the real value.";
+
+// An argument that stands for another call's result ("<result from step 1>",
+// "the result of calculate"): written when calls that depend on each other
+// are made at once.
+fn placeholder_arg(args: Json): bool {
+    if (!args.is_object()) { return false; }
+    for (k in args.keys()) {
+        let v = args.get(k);
+        if (!v.is_string()) { continue; }
+        let t = v.as_string().trim().lower();
+        if (len(t) > 80) { continue; }   // file text, code: never a placeholder
+        let wrapped = (t.starts_with("<") && t.ends_with(">") && !t.contains("</")) || (t.starts_with("{") && t.ends_with("}") && !t.contains(":"));
+        let says = false;
+        for (w in ["result", "output", "previous", "answer", "step", "value"]) { if (t.contains(w)) { says = true; } }
+        if (wrapped && says) { return true; }
+        if (t.contains("result of") || t.contains("result from") || t.contains("previous result") || t.contains("output of the")) { return true; }
+    }
+    return false;
+}
+
+// A request that begins by running something ("Run buggy.py. If it fails,
+// fix it"): its first step is the run, not reading or writing the file.
+fn run_first(text: string): bool {
+    let t = text.trim().lower();
+    for (w in ["run ", "execute ", "test ", "start "]) { if (t.starts_with(w)) { return true; } }
+    return false;
+}
+
+// A run_code result that shows the program failed.
+fn run_failed(res: string): bool {
+    return res.contains("Traceback (most recent call last)") || res.contains("[exit code ") || res.starts_with("error:")
+        || res.contains("can't open file") || res.contains("SyntaxError");
+}
+
+// A reply that ends by saying what it will do next ("Let's run it again.",
+// "Now I will fix the bug:"), as a model does when it shows the step
+// instead of calling a tool for it.
+fn announces_step(text: string): bool {
+    // the prose, without code blocks: its last sentence or two
+    let t = "";
+    let parts = text.split("```");
+    for (i, len(parts)) { if (i % 2 == 0) { t += parts[i] + " "; } }
+    t = t.trim().lower();
+    if (t == "") { return false; }
+    let from = len(t) - 160;
+    if (from < 0) { from = 0; }
+    let tail = t.substring(from, -1);
+    for (no in ["let me know", "let us know", "if you need", "if you want", "if you'd like", "feel free"]) {
+        if (tail.contains(no)) { return false; }
+    }
+    let says = ["let's ", "let me ", "i'll ", "i will ", "i'm going to ", "now i ", "next, i", "next i "];
+    for (w in says) { if (tail.contains(w)) { return true; } }
+    for (w in ["try again", "try running", "run it again"]) { if (tail.contains(w)) { return true; } }
+    // or begins with it ("Let's run the script:" then the code, then more about it)
+    let hn = len(t);
+    if (hn > 160) { hn = 160; }
+    let head = t.substring(0, hn);
+    let verbs = ["run", "execut", "test", "try", "fix", "creat", "writ", "make", "read", "search", "open", "check", "call", "list"];
+    for (w in says) {
+        let at = head.index_of(w, 0);
+        if (at < 0) { continue; }
+        let an = len(head) - (at + len(w));
+        if (an > 24) { an = 24; }
+        let after = head.substring(at + len(w), an);
+        for (v in verbs) { if (after.contains(v)) { return true; } }
+    }
+    return false;
+}
+
+// The text before a code block it ends with (what a reply shows instead of
+// calling a tool), ending with a line break.
+fn rstrip(s: string): string {
+    let n = len(s);
+    while (n > 0) {
+        let c = s.substring(n - 1, 1);
+        if (c != " " && c != "\n" && c != "\r" && c != "\t") { break; }
+        n--;
+    }
+    return s.substring(0, n);
+}
+
+fn before_shown_code(text: string): string {
+    let t = rstrip(text);
+    if (t.ends_with("```")) {
+        let open = t.substring(0, len(t) - 3).last_index_of("```");
+        if (open >= 0) { t = rstrip(t.substring(0, open)); }
+    }
+    if (t == "") { return ""; }
+    return t + "\n";
+}
+
 let const NO_ROOM: string = "Not run: the conversation is nearly as long as the context allows, so there is no room for more tool results. Answer the user now with what you have, without calling tools.";
 
 // A call's identity, to notice the same call made twice.
@@ -309,6 +435,29 @@ fn run(c: *ToolCfg, tk: *Tokenizer, name: string, args: Json): string {
         return search_page(c, tk, arg(args, "page"), q);
     }
     if (name == "run_code") { return run_code(c, arg(args, "language"), arg(args, "code")); }
+    if (name == "delete_file") { return delete_file(c, arg(args, "path")); }
+    if (name == "rename_file") {
+        let from = arg(args, "from");
+        if (from == "") { from = arg(args, "path"); }
+        let to = arg(args, "to");
+        if (to == "") { to = arg(args, "new"); }
+        return rename_file(c, from, to);
+    }
+    if (name == "terminal") {
+        let cmd = arg(args, "command");
+        if (cmd == "") { cmd = arg(args, "code"); }
+        return terminal(c, cmd);
+    }
+    if (name == "ssh") { return ssh(c, arg(args, "target"), arg(args, "command"), arg(args, "port"), arg(args, "key")); }
+    if (name == "mcp_call") {
+        let a = args.get("arguments");
+        if (a.is_string()) {
+            let p = json.parse(a.as_string());
+            if (p.ok()) { a = p; }
+        }
+        if (!a.is_object()) { a = json.object(); }
+        return mcp_call(arg(args, "server"), arg(args, "tool"), a);
+    }
     return "error: there is no tool called " + name;
 }
 
@@ -760,6 +909,37 @@ fn named_targets(c: *ToolCfg, text: string): Json {
     return out;
 }
 
+// A message that is an instruction to delete a named file, not a question and
+// not also a request to write one. "remove the bug in main.py" is an edit.
+fn delete_intent(c: *ToolCfg, text: string): bool {
+    if (!c.write) { return false; }
+    let low = " " + text.lower().replace("\n", " ").replace(",", " ").replace(".", " . ").replace("?", " ? ") + " ";
+    for (q in [" how do i ", " how can i ", " how to ", " how would ", " how should ", " explain ", " what is ", " what does ", " why ", " should i ", " what would ", " what happens ", " can i "]) {
+        if (low.contains(q)) { return false; }
+    }
+    if (low.contains("n't") || low.contains(" do not ") || low.contains(" dont ") || low.contains(" never ") || low.contains(" rather not ")) { return false; }
+    for (v in [" create ", " write ", " edit ", " replace ", " update ", " rewrite ", " append ", " change ", " fix ", " modify "]) {
+        if (low.contains(v)) { return false; }
+    }
+    let verb = false;
+    for (v in [" delete ", " erase ", " nuke ", " wipe ", " trash ", " discard ", " ditch ", " purge ", " scrap ", " unlink ", " get rid of "]) {
+        if (low.contains(v)) { verb = true; }
+    }
+    if (!verb) { return false; }
+    return names_file(text);
+}
+
+// "rename a.py to b.py", or "move the file a.py".
+fn rename_intent(c: *ToolCfg, text: string): bool {
+    if (!c.write) { return false; }
+    let low = " " + text.lower().replace("\n", " ").replace(",", " ").replace(".", " . ").replace("?", " ? ") + " ";
+    for (q in [" how do i ", " how can i ", " how to ", " how would ", " how should ", " explain ", " what is ", " what does ", " why ", " should i "]) {
+        if (low.contains(q)) { return false; }
+    }
+    if (!(low.contains(" rename ") || low.contains(" move the file ") || low.contains(" move file ") || low.contains(" move this file "))) { return false; }
+    return names_file(text);
+}
+
 // A message asking to make or change a file it names (or "a file"): true when
 // the write tools are on. Questions about how to do it are not requests.
 fn write_intent(c: *ToolCfg, text: string): bool {
@@ -769,7 +949,8 @@ fn write_intent(c: *ToolCfg, text: string): bool {
         if (low.contains(q)) { return false; }
     }
     let verb = false;
-    for (v in [" create ", " write ", " make ", " save ", " add ", " append ", " change ", " edit ", " replace ", " update ", " insert ", " put ", " fix ", " modify ", " overwrite ", " rewrite ", " rename ", " remove ", " delete ", " set "]) {
+    if (delete_intent(c, text) || rename_intent(c, text)) { return false; }
+    for (v in [" create ", " write ", " make ", " save ", " add ", " append ", " change ", " edit ", " replace ", " update ", " insert ", " put ", " fix ", " modify ", " overwrite ", " rewrite ", " set "]) {
         if (low.contains(v)) { verb = true; }
     }
     if (!verb) { return false; }
@@ -2533,7 +2714,28 @@ fn write_file(c: *ToolCfg, path: string, content0: string, mode0: string): strin
     else if (exists) { out = "Replaced " + name + f" ({size_text(len(data))}, {line_count(data)} lines)"; }
     else { out = "Created " + name + f" ({size_text(len(data))}, {line_count(data)} lines)"; }
     if (saved != "") { out += "; the old version is saved at " + saved; }
+    c.written.push(name);
     return out;
+}
+
+// A run that could not find a file this session wrote elsewhere ("python
+// hello.py" for demo/hello.py): where that file is.
+fn where_written(c: *ToolCfg, code: string, res: string): string {
+    let lr = res.lower();
+    if (!(lr.contains("can't open file") || lr.contains("no such file") || lr.contains("cannot find path") || lr.contains("does not exist"))) { return ""; }
+    let i = len(c.written) - 1;
+    while (i >= 0) {
+        let w = c.written[i];
+        let slash = w.last_index_of("/");
+        if (slash > 0) {
+            let bn = w.substring(slash + 1, -1);
+            if (code.contains(bn) && !code.contains(w)) {
+                return "\n[" + bn + " is at " + w + ", from the current folder: run it as " + w + "]";
+            }
+        }
+        i--;
+    }
+    return "";
 }
 
 fn edit_file(c: *ToolCfg, path: string, find0: string, replace0: string): string {
@@ -2594,6 +2796,46 @@ fn edit_file(c: *ToolCfg, path: string, find0: string, replace0: string): string
     return out;
 }
 
+fn delete_file(c: *ToolCfg, path: string): string {
+    let tr = write_target(c, path);
+    if (!tr.ok()) { return "error: " + tr.error(); }
+    let full = tr.value();
+    let name = path.trim().replace("\\", "/");
+    if (file.isdir(full) == 1) { return "error: " + name + " is a folder; folders are removed with the terminal tool"; }
+    if (file.isfile(full) == 0) { return "error: there is no file " + name; }
+    if (!ask_user(c, name, full, "Delete " + name + "?")) { return "the user chose not to delete " + name; }
+    let saved = backup(full);
+    if (file.remove(full) == 0) { return "error: cannot delete " + name; }
+    let out = "Deleted " + name;
+    if (saved != "") { out += "; a copy is saved at " + saved; }
+    return out;
+}
+
+fn rename_file(c: *ToolCfg, from0: string, to0: string): string {
+    let tr = write_target(c, from0);
+    if (!tr.ok()) { return "error: " + tr.error(); }
+    let full = tr.value();
+    let name = from0.trim().replace("\\", "/");
+    if (file.isdir(full) == 1) { return "error: " + name + " is a folder; move folders with the terminal tool"; }
+    if (file.isfile(full) == 0) { return "error: there is no file " + name; }
+    let to = to0.trim().replace("\\", "/");
+    if (to == "" || to.ends_with("/")) { return "error: give the new name"; }
+    if (!to.contains("/")) {
+        let dir = parent_of(full);
+        to = (dir == "" ? to : dir + "/" + to);
+    }
+    let dest = write_target(c, to);
+    if (!dest.ok()) { return "error: " + dest.error(); }
+    let full2 = dest.value();
+    if (file.isfile(full2) == 1 || file.isdir(full2) == 1) { return "error: " + to + " already exists; nothing was renamed"; }
+    if (!ask_user(c, name, full + "\n-> " + full2, "Rename " + name + "?")) { return "the user chose not to rename " + name; }
+    if (!make_dirs(full2)) { return "error: cannot make the folders for " + to; }
+    if (st_file_rename(full, full2) == 0) { return "error: cannot rename " + name; }
+    let shown = to0.trim().replace("\\", "/");
+    if (shown == "") { shown = to; }
+    return "Renamed " + name + " to " + shown;
+}
+
 // ---- run_code ----
 
 priv fn quote(p: string): string {
@@ -2619,6 +2861,7 @@ priv fn python_exe(): string {
 
 fn run_code(c: *ToolCfg, lang0: string, code: string): string {
     let res = run_code_once(c, lang0, code, true);
+    res += where_written(c, code, res);
     // Models sometimes escape their code twice, sending a literal \n for each line
     // break: Python then fails on the first backslash. Run it once more, unescaped.
     if (res.contains("unexpected character after line continuation character") && !code.contains("\n") && code.contains("\\n")) {
@@ -2631,6 +2874,8 @@ fn run_code(c: *ToolCfg, lang0: string, code: string): string {
 priv fn run_code_once(c: *ToolCfg, lang0: string, code: string, ask: bool): string {
     let lang = lang0.lower().trim();
     if (lang == "py" || lang == "python3") { lang = "python"; }
+    // "python primes.py" sent as Python code: the command it is
+    if (lang == "python" && runs_py_file(code)) { lang = "shell"; }
     if (lang == "sh" || lang == "bash" || lang == "powershell" || lang == "cmd") { lang = "shell"; }
     if (lang != "python" && lang != "shell") { return "error: language must be python or shell"; }
     if (code.trim() == "") { return "error: no code"; }
@@ -2675,6 +2920,143 @@ priv fn run_code_once(c: *ToolCfg, lang0: string, code: string, ask: bool): stri
     else if (code_n != 0) { res += f"\n[exit code {code_n}]"; }
     if (res == "") { res = "[no output]"; }
     return res;
+}
+
+// One command line that runs a .py file ("python primes.py", "py -3 x.py 5").
+fn runs_py_file(code: string): bool {
+    let t = code.trim();
+    if (t.contains("\n") || !t.contains(".py")) { return false; }
+    return t.starts_with("python ") || t.starts_with("python3 ") || t.starts_with("py ");
+}
+
+let const TERM_TIMEOUT_MS: int = 120000;
+
+priv fn finish_run(out: string, code_n: int, timeout_ms: int, max_out: int): string {
+    let res = out.replace("\r\n", "\n");
+    while (res.ends_with("\n")) { res = res.substring(0, len(res) - 1); }
+    if (len(out) >= max_out) { res += f"\n[output cut at {max_out} bytes]"; }
+    if (code_n == -1) { res += f"\n[stopped after {timeout_ms / 1000} seconds]"; }
+    else if (code_n == -2) { return "error: " + res; }
+    else if (code_n != 0) { res += f"\n[exit code {code_n}]"; }
+    if (res == "") { res = "[no output]"; }
+    return res;
+}
+
+// A command on this computer. The folder it ends in is the next command's start.
+fn terminal(c: *ToolCfg, command: string): string {
+    let cmd = command.trim();
+    if (cmd == "") { return "error: no command"; }
+    if (c.confirm) {
+        io.println(term_box("terminal", cmd));
+        io.print("Run this command? [y/N] ");
+        io.flush();
+        let a = io.readln().trim().lower();
+        if (a != "y" && a != "yes") { return "the user chose not to run this command"; }
+    }
+    let cwd = c.shell_cwd;
+    if (cwd == "" || file.isdir(cwd) == 0) {
+        cwd = len(c.roots) > 0 ? base(c) : os.cwd();
+    }
+    let ext = ".sh";
+    let src = "";
+    let launch = "";
+    let path = "";
+    if (windows()) {
+        ext = ".ps1";
+        src = "\xEF\xBB\xBF$ProgressPreference = 'SilentlyContinue'\n"
+            + "try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}\n"
+            + "Set-Location -LiteralPath '" + cwd.replace("'", "''") + "'\n"
+            + ". {\n" + cmd + "\n} *>&1 | Out-String -Width 160 -Stream\n"
+            + "$kc = if ($LASTEXITCODE) { $LASTEXITCODE } else { 0 }\n"
+            + "'@@STRATA_CWD@@' + (Get-Location).Path\n"
+            + "exit $kc\n";
+        path = file.join(os.tempdir(), f"strata_term_{os.getpid()}_{st_next_id()}{ext}");
+        if (file.write(path, src) == 0) { return "error: cannot write " + path; }
+        launch = "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File " + quote(path);
+    } else {
+        src = "cd " + quote(cwd) + " || exit 126\nset +e\n" + cmd + "\nec=$?\necho @@STRATA_CWD@@$(pwd)\nexit $ec\n";
+        path = file.join(os.tempdir(), f"strata_term_{os.getpid()}_{st_next_id()}{ext}");
+        if (file.write(path, src) == 0) { return "error: cannot write " + path; }
+        launch = "sh " + quote(path);
+    }
+    let out: string = st_run(launch, cwd, TERM_TIMEOUT_MS, RUN_MAX_OUT);
+    let code_n = st_run_exit();
+    file.remove(path);
+    let marker = "@@STRATA_CWD@@";
+    let at = out.index_of(marker, 0);
+    if (at >= 0) {
+        let nl = out.index_of("\n", at);
+        let got = (nl < 0 ? out.substring(at + len(marker), -1) : out.substring(at + len(marker), nl - at - len(marker))).trim();
+        if (got != "" && file.isdir(got) == 1) { c.shell_cwd = got; }
+        out = out.substring(0, at) + (nl < 0 ? "" : out.substring(nl + 1, -1));
+    }
+    let res = finish_run(out, code_n, TERM_TIMEOUT_MS, RUN_MAX_OUT);
+    let here = c.shell_cwd != "" ? c.shell_cwd : cwd;
+    return res + "\n[folder: " + here + "]";
+}
+
+priv fn ssh_safe(t: string): bool {
+    if (t == "") { return false; }
+    for (i, len(t)) {
+        let ch = t[i];
+        let ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+            || ch == '@' || ch == '.' || ch == '-' || ch == '_' || ch == ':';
+        if (!ok) { return false; }
+    }
+    return true;
+}
+
+fn find_ssh(): string {
+    if (windows()) {
+        let d = os.getenv("SystemRoot") + "\\System32\\OpenSSH\\ssh.exe";
+        if (file.isfile(d) == 1) { return d; }
+    }
+    return os.which("ssh");
+}
+
+// One remote command. BatchMode: a missing key fails instead of asking for a password.
+fn ssh(c: *ToolCfg, target0: string, command: string, port0: string, key0: string): string {
+    let target = target0.trim();
+    let cmd = command.trim();
+    let port = port0.trim();
+    let key = key0.trim();
+    if (cmd == "") { return "error: no command"; }
+    if (port == "") {
+        let colon = target.last_index_of(":");
+        let at = target.last_index_of("@");
+        if (colon > at && at >= 0) {
+            let maybe = target.substring(colon + 1, -1);
+            let digits = maybe.len() > 0;
+            for (i, maybe.len()) if (!is_digit(maybe[i])) { digits = false; }
+            if (digits) {
+                port = maybe;
+                target = target.substring(0, colon);
+            }
+        }
+    }
+    if (port == "") { port = "22"; }
+    if (!ssh_safe(target)) { return "error: target must be user@host or a host name (letters, digits, . - _ @ :)"; }
+    if (!ssh_safe(port) || port.contains("@") || port.contains(".")) { return "error: port must be a number"; }
+    let port_n = io.to_int(port);
+    if (port_n < 1 || port_n > 65535) { return "error: port must be from 1 to 65535"; }
+    let exe = find_ssh();
+    if (exe == "") { return "error: OpenSSH is not installed (ssh was not found)"; }
+    if (key != "") {
+        if (file.isfile(key) == 0) { return "error: SSH key not found: " + key; }
+    }
+    if (c.confirm) {
+        io.println(term_box("ssh " + target, cmd));
+        io.print("Run this on " + target + "? [y/N] ");
+        io.flush();
+        let a = io.readln().trim().lower();
+        if (a != "y" && a != "yes") { return "the user chose not to run this command"; }
+    }
+    let cmdline = quote(exe) + " -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=accept-new";
+    if (port != "22") { cmdline += " -p " + port; }
+    if (key != "") { cmdline += " -i " + quote(key); }
+    cmdline += " " + target + " " + quote(cmd);
+    let out: string = st_run(cmdline, "", TERM_TIMEOUT_MS, RUN_MAX_OUT);
+    return finish_run(out, st_run_exit(), TERM_TIMEOUT_MS, RUN_MAX_OUT);
 }
 
 priv fn term_box(lang: string, code: string): string {

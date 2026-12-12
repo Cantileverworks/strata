@@ -9,6 +9,8 @@
 
 let fails = 0;
 
+fn yn(b: bool): string { if (b) { return "y"; } return "n"; }
+
 fn check(what: string, got: string, want: string) {
     if (got != want) { io.println("FAIL " + what + ": got [" + got + "] want [" + want + "]"); fails++; }
 }
@@ -104,7 +106,7 @@ fn main(args: []string): int {
     let tk = tkr.value();
     tools.fit_context(&c, 4096);   // parts of 819 tokens
     has("summary", tools.summary(&c), "run_code");
-    if (tools.defs(&c).len() != 17) { io.println("FAIL defs count"); fails++; }
+    if (tools.defs(&c).len() != 22) { io.println(f"FAIL defs count {tools.defs(&c).len()}"); fails++; }
     has("list", tools.list_files(&c, "."), "tools.nxa");
     has("list sub", tools.list_files(&c, "native"), "strata_native.c");
     // a long file: stored, in parts of whole lines
@@ -258,6 +260,38 @@ fn main(args: []string): int {
     check("an edit, not whole", tools.whole_file_target("In hello.py, replace Hello with Howdy"), "");
     has("edit outside", tools.edit_file(&w, "../x.txt", "a", "b"), "leaves the shared folder");
     has("write in names", tools.summary(&w), "write_file, edit_file");
+    tools.write_file(&w, "gone.txt", "bye\n", "");
+    has("delete", tools.delete_file(&w, "gone.txt"), "Deleted gone.txt");
+    if (file.isfile(file.join(wd, "gone.txt")) == 1) { io.println("FAIL gone.txt still there"); fails++; }
+    has("delete missing", tools.delete_file(&w, "gone.txt"), "no file");
+    has("delete folder", tools.delete_file(&w, "a"), "is a folder");
+    has("delete dotdot", tools.delete_file(&w, "../evil.txt"), "leaves the shared folder");
+    tools.write_file(&w, "old.txt", "x\n", "");
+    has("rename", tools.rename_file(&w, "old.txt", "new.txt"), "Renamed old.txt to new.txt");
+    if (file.isfile(file.join(wd, "new.txt")) == 0) { io.println("FAIL new.txt missing"); fails++; }
+    has("rename missing", tools.rename_file(&w, "old.txt", "again.txt"), "no file");
+    has("rename exists", tools.rename_file(&w, "new.txt", "notes.txt"), "already exists");
+    if (!tools.delete_intent(&w, "Delete notes.txt")) { io.println("FAIL delete intent"); fails++; }
+    if (tools.delete_intent(&w, "How do I delete notes.txt?")) { io.println("FAIL delete question"); fails++; }
+    if (tools.delete_intent(&w, "Please don't delete notes.txt")) { io.println("FAIL delete negation"); fails++; }
+    if (tools.write_intent(&w, "Delete notes.txt")) { io.println("FAIL delete is not a write"); fails++; }
+    if (!tools.rename_intent(&w, "Rename notes.txt to done.txt")) { io.println("FAIL rename intent"); fails++; }
+    has("ssh target", tools.ssh(&w, "not a host", "uptime", "", ""), "target must be");
+    if (win) {
+        let tr = tools.parse("code", wd);
+        if (!tr.ok()) { io.println("FAIL terminal parse: " + tr.error()); fails++; }
+        else {
+            let tw = tr.value();
+            has("terminal", tools.terminal(&tw, "Write-Output strata-term-ok"), "strata-term-ok");
+            file.mkdir(file.join(wd, "sub"));
+            tools.terminal(&tw, "Set-Location sub");
+            has("terminal stays", tools.terminal(&tw, "Write-Output (Get-Location).Path"), "sub");
+        }
+    }
+    has("mcp down", mcp_call("demo", "echo", json.object()), "no MCP server");
+    let sm = tools.parse("ssh,mcp", "");
+    if (!sm.ok()) { io.println("FAIL parse ssh,mcp: " + sm.error()); fails++; }
+    else { has("ssh mcp names", tools.summary(&sm.value()), "ssh, mcp_call"); }
     let ro: ToolCfg = tools.parse("files", wd).value();
     // a folder outside: refused and asked about; the user may allow reading, or writing too
     let od = file.join(os.tempdir(), f"strata_other_test_{os.getpid()}");
@@ -343,6 +377,27 @@ fn main(args: []string): int {
     check("double escaped", tools.run_code(&c, "python", "x = 6\\nprint(x * 7)"), "42");
     has("real backslash n kept", tools.run_code(&c, "python", "print('a\\nb'.count('\\n'))"), "1");
     has("bad lang", tools.run_code(&c, "ruby", "puts 1"), "error");
+    check("py imports from its folder", tools.run_code(&c, "python", "import sys, os; print(sys.path[0] == os.getcwd())"), "True");
+    check("python file.py is a command", yn(tools.runs_py_file("python primes.py")) + yn(tools.runs_py_file("py -3 x.py 5")) + yn(tools.runs_py_file("print('python a.py')")) + yn(tools.runs_py_file("python a.py\nprint(1)")), "yynn");
+    // steps: a reply that says what it does next, and arguments that wait for a result
+    check("announces", yn(tools.announces_step("It failed. Let's run it again.")) + yn(tools.announces_step("Now I will fix the bug:\n```python\nx = 1\n```")), "yy");
+    check("final answers", yn(tools.announces_step("The output is:\n```\n2 3 5\n```")) + yn(tools.announces_step("Done! Let me know if you need anything else.")) + yn(tools.announces_step("")), "nnn");
+    check("announces first", yn(tools.announces_step("Let's run the script and see.\n```python\nprint(1)\n```\nThis script prints one number, and it is a very simple script that shows how printing works in Python, which is useful for beginners learning it.")) + yn(tools.announces_step("Let me explain what this does.\n```python\nprint(1)\n```\nThis script prints one number, and it is a very simple script that shows how printing works in Python, which is useful for beginners.")), "yn");
+    check("run first", yn(tools.run_first("Run buggy.py. If it fails, fix it.")) + yn(tools.run_first("Fix buggy.py and run it")), "yn");
+    check("before shown code", tools.before_shown_code("Let's run it:\n```bash\npython a.py\n```\n"), "Let's run it:\n");
+    check("no code", tools.before_shown_code("Let's run it."), "Let's run it.\n");
+    let ph = json.object();
+    ph.set("value", json.string("<result from step 1>"));
+    ph.set("from", json.string("m"));
+    let ph2 = json.object();
+    ph2.set("value", json.string("the result of calculate"));
+    let real = json.object();
+    real.set("value", json.string("56088"));
+    real.set("html", json.string("<b>"));
+    let pg = json.object();
+    pg.set("content", json.string("<html><body>The result</body></html>"));
+    pg.set("tag", json.string("<br>"));
+    check("placeholders", yn(tools.placeholder_arg(ph)) + yn(tools.placeholder_arg(ph2)) + yn(tools.placeholder_arg(real)) + yn(tools.placeholder_arg(pg)), "yynn");
     if (fails == 0) { io.println("all tool checks passed"); } else { io.println(f"{fails} FAILED"); }
     return fails;
 }

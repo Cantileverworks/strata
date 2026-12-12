@@ -65,6 +65,7 @@ struct Opts {
     origins: string;           // serve: browser origins allowed besides local pages
     tools: string = "default"; // built-in tools: default (calc,time,text,files), all, none, or a list
     tools_dir: string;         // folders the file and code tools work in (the current one by default)
+    mcp: string;               // mcp.json for the mcp tool; empty searches the usual places
     rest: []string;
 }
 
@@ -109,6 +110,8 @@ struct Gen {
     tool_names: []string;
     tool_params: []string;   // each tool's parameters schema, as JSON text
     force: []string;      // the reply must be one call to one of these tools
+    force_any: bool;      // the reply goes on from `prefix` with a call to any tool
+    prefix: string;       // what the reply already says (force_any)
 }
 
 fn usage() {
@@ -149,9 +152,10 @@ fn usage() {
     io.println("  --prompt-tokens N     bench prompt length (512)");
     io.println("  -p, --port N          serve: port (11435; Ollama itself uses 11434)");
     io.println("  --origins LIST        serve: browser origins allowed besides local pages, comma-separated (* = any)");
-    io.println("  --tools LIST          built-in tools for chat and serve: calc, time, text, files, write, web, code;");
+    io.println("  --tools LIST          built-in tools for chat and serve: calc, time, text, files, write, web, code, ssh, mcp;");
     io.println("                        default = calc,time,text,files; all; none");
     io.println("  --tools-dir DIRS      folders the files and code tools may use (the current folder)");
+    io.println("  --mcp FILE            mcp.json for the mcp tool (else the shared folder, or KrakenCode/Strata config)");
     io.println("  -v, --verbose         timings and memory after each answer");
 }
 
@@ -193,6 +197,7 @@ fn parse_args(args: []string): Result[Opts] {
         else if (a == "--origins") { o.origins = v; }
         else if (a == "--tools") { o.tools = v; }
         else if (a == "--tools-dir") { o.tools_dir = v; }
+        else if (a == "--mcp") { o.mcp = v; }
         else { took = false; }
         if (took) {
             if (!has_val) { return err("option " + a + " needs a value"); }
@@ -534,8 +539,13 @@ fn save_session(e: *Engine, name: string, system: string, keep: int, msgs: []Mes
 fn cmd_chat(o: *Opts): Result[void] {
     let tc = tools.parse(o.tools, o.tools_dir)?;
     tc.confirm = true;   // code runs only after a yes
+    tc.mcp_path = o.mcp;
     tools.fit_context(&tc, o.ctx);
     let e = load_engine(o)?;
+    if (tc.mcp) {
+        let project = len(tc.roots) > 0 ? tc.roots[0] : os.cwd();
+        mcp_boot(tc.mcp_path, project);
+    }
     io.eprintln(term.dim(f"{e.m.name} on {device_line(&e)} | format {e.tp.name} | loaded in {e.load_ms:.0} ms"));
     let tools_on = tools.any(&tc) && e.tp.format != chat.RAW;
     let tdefs = tools.defs(&tc);
@@ -720,6 +730,7 @@ fn cmd_chat(o: *Opts): Result[void] {
             if (!r.ok()) { io.eprintln(term.dim("could not save the session: " + r.error())); }
         }
     }
+    if (tc.mcp) { mcp_shutdown(); }
     return ok();
 }
 
@@ -1491,6 +1502,26 @@ fn ensure_jc(srv: *Server) {
 
 // Runs the prompt text and samples a reply. With a stream, pieces go out as they
 // are made (held back only while they could be the start of a stop string).
+// A reply caught in a loop: its newest 200 bytes are already 3 times in
+// the 3000 before them (a model that repeats itself keeps on until the
+// context is full, minutes later).
+fn looping(all: string): bool {
+    let n = len(all);
+    if (n < 3000) { return false; }
+    let tail = all.substring(n - 200, 200);
+    if (tail.trim() == "") { return false; }
+    let from = n - 3000;
+    let seen = 0;
+    while (true) {
+        let at = all.index_of(tail, from);
+        if (at < 0 || at >= n - 200) { break; }
+        seen++;
+        if (seen >= 3) { return true; }
+        from = at + 200;   // not overlapping: a long line of dashes is not a loop
+    }
+    return false;
+}
+
 // Up to `most` tokens that may come next, guessed from the text so far
 // (prompt lookup): the last time the newest 3 (else 2) tokens, ending with
 // `next`, were seen, what followed them. Copies of code, file text and
@@ -1526,9 +1557,9 @@ fn complete(srv: *Server, text: string, g: *Gen, kind: int, name: string, id: st
     let out = Outcome { reason: "stop" };
     let blockm = g.block != "";
     let tools_on = g.tools && !blockm;   // a file written as a code block: no calls in it
-    let forced = tools_on && len(g.force) > 0;
+    let forced = tools_on && (len(g.force) > 0 || g.force_any);
     let ptext = text;
-    if (forced) { ptext = text + "<tool_call>\n"; }   // the reply is begun as a call
+    if (forced) { ptext = text + g.prefix + "<tool_call>\n"; }   // the reply is begun (or goes on) as a call
     if (blockm) { ptext = text + g.block; }           // or as the file's code block
     let toks: []int;
     if (e.tk.add_bos && e.tk.bos >= 0) { toks.push(e.tk.bos); }
@@ -1579,7 +1610,8 @@ fn complete(srv: *Server, text: string, g: *Gen, kind: int, name: string, id: st
     if (g.json || tools_on) {
         ensure_jc(srv);
         st_json_schema_clear(srv.jc);
-        if (forced) { jroot = forced_root(srv.jc, g); }
+        if (forced && g.force_any) { jroot = tool_call_root(srv.jc, g); }
+        else if (forced) { jroot = forced_root(srv.jc, g); }
         else if (tools_on) { jroot = tool_call_root(srv.jc, g); }
         else if (g.schema != "") { jroot = schema_root(srv.jc, g.schema); }
     }
@@ -1659,6 +1691,11 @@ fn complete(srv: *Server, text: string, g: *Gen, kind: int, name: string, id: st
             break;
         }
         if (json_end) { out.reason = "stop"; break; }
+        if (n % 32 == 0 && looping(all)) {
+            io.eprintln(term.color("  the reply repeats itself: stopped", "yellow"));
+            out.reason = "stop";
+            break;
+        }
         if (blockm) {   // the block's closing fence ends the reply
             let close = all.index_of("\n```", len(g.block) - 1);
             if (close >= 0) { all = all.substring(0, close + 4); out.reason = "stop"; break; }
@@ -1953,7 +1990,7 @@ fn oai_calls(calls: Json, stream: bool): Json {
     return arr;
 }
 
-let const MAX_TOOL_ROUNDS: int = 8;
+let const MAX_TOOL_ROUNDS: int = 12;
 
 // What ends the system prompt: the tools, then a JSON schema to follow.
 fn extra_for(g: *Gen, tdefs: Json, builtin: []string, tc: *ToolCfg): string {
@@ -2200,12 +2237,20 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
     let round = 0;
     let last = false;      // the tool rounds are used up: this generation is the answer
     let made: []string;    // calls run so far in this answer
+    let goes_on = 0;       // replies that announced a step and were made to take it
+    let run_named = false; // the message begins by running a file it names
     // A web address or shared file the user names is read before the model
     // answers, as if it had called the tool: small models often answer about
     // it from memory instead.
     if (len(builtin) > 0 && msgs.is_array() && msgs.len() > 0 && msgs.get(msgs.len() - 1).get("role").as_string() == "user") {
         let utext = content_text(msgs.get(msgs.len() - 1).get("content"));
-        let pre = tools.named_targets(&srv.tc, utext);
+        let pre = json.array();
+        if (!tools.run_first(utext)) { pre = tools.named_targets(&srv.tc, utext); }
+        else if (builtin.contains("run_code")) {
+            // "Run buggy.py": the reply begins with the run
+            let named = tools.named_targets(&srv.tc, utext);
+            for (k, named.len()) { if (named.get(k).get("name").as_string() == "read_file") { run_named = true; } }
+        }
         let whole = "";
         if (builtin.contains("write_file")) { whole = tools.whole_file_target(utext); }
         let pcalls = json.array();
@@ -2270,7 +2315,21 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
             if (b >= 0 && msgs.get(b).get("role").as_string() == "assistant") { offer = content_text(msgs.get(b).get("content")); }
         }
     }
-    if (builtin.contains("write_file") && umsg != "") {
+    // "Run it; if it fails, fix it": a failed run is followed by an edit, and
+    // an edit by a run, until a run works (or three fixes were tried)
+    let fix_loop = umsg != "" && builtin.contains("run_code") && builtin.contains("edit_file") && tools.run_first(umsg) && tools.write_intent(&srv.tc, umsg);
+    let fixes = 0;
+    if (run_named) {
+        g.force.push("run_code");
+        io.eprintln(term.dim("  the message begins by running a file: the reply begins with run_code"));
+    }
+    if (builtin.contains("delete_file") && umsg != "" && !tools.run_first(umsg) && tools.delete_intent(&srv.tc, umsg)) {
+        g.force.push("delete_file");
+        io.eprintln(term.dim("  the message asks to delete a file: the reply begins with delete_file"));
+    } else if (builtin.contains("rename_file") && umsg != "" && !tools.run_first(umsg) && tools.rename_intent(&srv.tc, umsg)) {
+        g.force.push("rename_file");
+        io.eprintln(term.dim("  the message asks to rename a file: the reply begins with rename_file"));
+    } else if (builtin.contains("write_file") && umsg != "" && !tools.run_first(umsg)) {
         let said_yes = offer != "" && tools.affirmative(umsg) && tools.offers_write(&srv.tc, offer);
         let nf = "";
         if (tools.write_intent(&srv.tc, umsg)) { nf = tools.new_file_target(&srv.tc, umsg); }
@@ -2291,6 +2350,9 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
     while (true) {
         let o1 = complete(srv, text, &g, kind, name, id, &st, streaming);
         g.force.clear();   // only the first reply
+        let went_on = g.prefix;   // a reply that said what it would do next, and now does it
+        g.force_any = false;
+        g.prefix = "";
         oc.prompt_n += o1.prompt_n;
         oc.prompt_ms += o1.prompt_ms;
         oc.gen_n += o1.gen_n;
@@ -2302,7 +2364,9 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
         if (oc.error != "") { break; }
         let rp = split_reply(o1.text, &g);
         rp_content = rp.get("content").as_string();
+        if (went_on != "") { rp_content = went_on + rp_content; }
         let calls = rp.get("calls");
+        let was_block = g.block != "";
         if (g.block != "") {
             // the file's code block, written as if the model had called write_file
             let code = o1.text.substring(len(g.block), -1);
@@ -2334,6 +2398,17 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
             else { theirs.push(calls.get(i)); }
         }
         rp_calls = theirs;
+        // "Let's run it again:" with no call, in the middle of a task: the
+        // reply goes on with the call it announced (what it showed instead,
+        // such as a command in a code block, is left out of it)
+        if (mine.len() == 0 && theirs.len() == 0 && o1.reason == "stop" && !last && went_on == "" && used.len() > 0
+            && round < MAX_TOOL_ROUNDS && goes_on < 2 && tools.announces_step(rp_content)) {
+            goes_on++;
+            g.force_any = true;
+            g.prefix = tools.before_shown_code(rp_content);
+            io.eprintln(term.dim("  the reply says what it will do next without a call: it goes on with one"));
+            continue;
+        }
         // the client's own calls go back to it; so does a reply cut short
         if (mine.len() == 0 || theirs.len() > 0 || o1.reason != "stop" || last) { break; }
         // a call runs only if its result and the answer still fit in the context
@@ -2342,7 +2417,9 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
         let limit = round >= MAX_TOOL_ROUNDS;
         let am = json.object();
         am.set("role", json.string("assistant"));
-        am.set("content", json.string(rp_content));
+        // a file written as a code block is kept as the plain call: shown
+        // again, the block is what the next reply would copy
+        if (was_block) { am.set("content", json.string("")); } else { am.set("content", json.string(rp_content)); }
         am.set("tool_calls", mine);
         msgs.push(am);
         for (k, mine.len()) {
@@ -2353,7 +2430,8 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
             let full = left < tools.room_needed(&srv.tc, tn);
             if (full) { res = tools.NO_ROOM; }
             else if (limit) { res = tools.NO_MORE; }
-            else if (made.contains(key)) { res = tools.REPEATED; }
+            else if (made.contains(key)) { res = tools.REPEATED; goes_on = 2; }
+            else if (tools.placeholder_arg(f.get("arguments")) && k > 0) { res = tools.PLACEHOLDER; }
             let ran = res == "";
             if (ran) {
                 made.push(key);
@@ -2363,15 +2441,23 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
                 let targs = json.stringify(f.get("arguments"));
                 io.eprintln(term.dim(f"  tool {tn}({targs}): {len(res)} bytes in {tms:.0} ms"));
                 left -= len(res) / 3 + 16;
+                // a file changed: running or reading it again is a new call
+                if ((tn == "write_file" || tn == "edit_file" || tn == "delete_file" || tn == "rename_file") && !res.starts_with("error")) {
+                    let keep: []string;
+                    for (mk in made) { if (!mk.starts_with("run_code ") && !mk.starts_with("read_file ") && !mk.starts_with("list_files ")) { keep.push(mk); } }
+                    made = keep;
+                }
             }
             let tm = json.object();
             tm.set("role", json.string("tool"));
+            // after the round's last result, a request in steps is reminded of the rest
             tm.set("content", json.string(res));
             msgs.push(tm);
             if (!ran) {   // only calls that ran are shown and listed
                 let why = "repeated";
                 if (res == tools.NO_MORE) { why = "over the limit"; }
                 if (res == tools.NO_ROOM) { why = "context nearly full"; }
+                if (res == tools.PLACEHOLDER) { why = "it waits for another call's result"; }
                 io.eprintln(term.dim(f"  tool {tn} not run: {why}"));
                 continue;
             }
@@ -2385,6 +2471,27 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
             if (streaming && !api.send(&st, tool_chunk(kind, name, id, u))) { oc.reason = "disconnected"; }
         }
         if (oc.reason == "disconnected") { break; }
+        if (fix_loop && !limit) {
+            let ran_bad = false;
+            let ran_ok = false;
+            let edited = false;
+            for (k, mine.len()) {
+                let tn = mine.get(k).get("function").get("name").as_string();
+                let r = msgs.get(msgs.len() - mine.len() + k).get("content").as_string();
+                if (tn == "run_code") { if (tools.run_failed(r)) { ran_bad = true; } else { ran_ok = true; } }
+                if ((tn == "edit_file" || tn == "write_file") && !r.starts_with("error")) { edited = true; }
+            }
+            if (ran_ok) { fix_loop = false; }
+            else if (ran_bad && fixes < 3) {
+                fixes++;
+                g.force.push("edit_file");
+                g.force.push("write_file");
+                io.eprintln(term.dim("  the run failed: the next reply fixes the file"));
+            } else if (edited) {
+                g.force.push("run_code");
+                io.eprintln(term.dim("  the file was fixed: the next reply runs it again"));
+            }
+        }
         let r2 = render_chat(&e.tp, msgs, extra_for(&g, tdefs, builtin, &srv.tc));
         if (!r2.ok()) { oc.error = r2.error(); break; }
         text = r2.value();
@@ -2731,7 +2838,12 @@ fn cmd_serve(o: *Opts): Result[void] {
         }
     }
     srv.tc = tools.parse(o.tools, o.tools_dir)?;
+    srv.tc.mcp_path = o.mcp;
     tools.fit_context(&srv.tc, o.ctx);
+    if (srv.tc.mcp) {
+        let project = len(srv.tc.roots) > 0 ? srv.tc.roots[0] : os.cwd();
+        mcp_boot(srv.tc.mcp_path, project);
+    }
     if (o.model != "") { ensure_model(&srv, o.model)?; }
     let lr = http.localhost(o.port);
     if (!lr.ok()) {

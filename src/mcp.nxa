@@ -1,0 +1,376 @@
+// MCP client: stdio servers from an mcp.json, called as mcp_call.
+// Same config shape as Claude Desktop and KrakenCode.
+//
+//   { "mcpServers": { "name": { "command": "...", "args": ["..."], "env": {} } } }
+//
+// Looked up from --mcp, then the shared folder (.kraken/mcp.json, mcp.json),
+// then beside the executable, then %APPDATA%/KrakenCode/mcp.json and Strata/mcp.json.
+
+let const MCP_PROTO: string = "2024-11-05";
+let const MCP_CALL_MS: int = 20000;
+let const MCP_INIT_MS: int = 15000;
+
+struct McpTool {
+    server: string;
+    name: string;
+    description: string;
+    schema: string;
+}
+
+struct McpServer {
+    name: string;
+    command: string;
+    proc: int;
+    next_id: int;
+}
+
+let mcp_servers: []McpServer;
+let mcp_tools: []McpTool;
+let mcp_booted = false;
+
+fn mcp_tool_count(): int { return len(mcp_tools); }
+
+fn mcp_has_server(name: string): bool {
+    for (t in mcp_tools) if (t.server == name) return true;
+    return false;
+}
+
+priv fn mcp_quote(s: string): string {
+    if (!s.contains(" ") && !s.contains("\"") && !s.contains("&") && !s.contains("|")
+        && !s.contains("<") && !s.contains(">") && !s.contains("^"))
+        return s;
+    return "\"" + s.replace("\"", "\\\"") + "\"";
+}
+
+priv fn mcp_on_windows(): bool { return os.path_sep() == "\\"; }
+
+fn mcp_build_cmdline(command: string, args_json: Json): string {
+    let use_cmd = mcp_on_windows() && (
+        command.lower() == "npx" || command.lower() == "npm"
+        || command.lower().ends_with(".cmd") || command.lower().ends_with(".bat")
+        || command.lower() == "uvx" || command.lower() == "uv"
+    );
+    let parts = "";
+    if (use_cmd) parts = "cmd.exe /c ";
+    parts = parts + mcp_quote(command);
+    if (args_json.ok() && args_json.is_array()) {
+        for (i, args_json.len()) {
+            parts = parts + " " + mcp_quote(args_json.get(i).as_string());
+        }
+    }
+    return parts;
+}
+
+fn mcp_send(proc: int, msg: string): bool {
+    let line = msg.replace("\n", " ").replace("\r", "") + "\n";
+    return st_mcp_write(proc, line, len(line)) > 0;
+}
+
+fn mcp_recv_id(proc: int, want_id: int, timeout_ms: int): string {
+    let t0 = time.now_ms();
+    while (true) {
+        let left = timeout_ms - (int)(time.now_ms() - t0);
+        if (left <= 0) return "";
+        let line: string = st_mcp_readline(proc, left);
+        if (line.len() == 0) return "";
+        let v = json.parse(line);
+        if (!v.ok() || !v.is_object()) continue;
+        if (!v.has("id")) continue;
+        if (v.get("id").as_int() == want_id) return line;
+        if (v.get("id").as_string() == (string)want_id) return line;
+    }
+    return "";
+}
+
+fn mcp_rpc(si: int, method: string, params: Json, timeout_ms: int): Json {
+    let s = mcp_servers[si];
+    let id = s.next_id;
+    s.next_id = id + 1;
+    mcp_servers[si] = s;
+    let req = json.object();
+    req.set("jsonrpc", json.string("2.0"));
+    req.set("id", json.int(id));
+    req.set("method", json.string(method));
+    if (params.ok()) req.set("params", params);
+    if (!mcp_send(s.proc, json.stringify(req))) return json.parse("{\"error\":\"send failed\"}");
+    let raw = mcp_recv_id(s.proc, id, timeout_ms);
+    if (raw.len() == 0) {
+        return json.parse("{\"error\":{\"message\":\"timed out after " + (string)(timeout_ms / 1000) + "s\"}}");
+    }
+    return json.parse(raw);
+}
+
+fn mcp_notify(si: int, method: string) {
+    let n = json.object();
+    n.set("jsonrpc", json.string("2.0"));
+    n.set("method", json.string(method));
+    mcp_send(mcp_servers[si].proc, json.stringify(n));
+}
+
+fn mcp_initialize(si: int): bool {
+    let client = json.object();
+    client.set("name", json.string("Strata"));
+    client.set("version", json.string("0.1.0"));
+    let params = json.object();
+    params.set("protocolVersion", json.string(MCP_PROTO));
+    params.set("capabilities", json.object());
+    params.set("clientInfo", client);
+    let resp = mcp_rpc(si, "initialize", params, MCP_INIT_MS);
+    if (!resp.ok() || !resp.has("result")) return false;
+    if (resp.has("error") && !resp.get("result").is_object()) return false;
+    mcp_notify(si, "notifications/initialized");
+    return true;
+}
+
+fn mcp_refresh_tools(si: int) {
+    let name = mcp_servers[si].name;
+    let kept: []McpTool;
+    for (t in mcp_tools) if (t.server != name) kept.push(t);
+    mcp_tools = kept;
+    let resp = mcp_rpc(si, "tools/list", json.object(), MCP_INIT_MS);
+    if (!resp.ok() || !resp.has("result")) return;
+    let result = resp.get("result");
+    if (!result.has("tools") || !result.get("tools").is_array()) return;
+    let listed = result.get("tools");
+    for (i, listed.len()) {
+        let t = listed.get(i);
+        if (!t.has("name")) continue;
+        let mt = McpTool {
+            server: name,
+            name: t.get("name").as_string(),
+            description: t.has("description") ? t.get("description").as_string() : "",
+            schema: t.has("inputSchema") ? json.stringify(t.get("inputSchema")) : "{}"
+        };
+        mcp_tools.push(mt);
+    }
+}
+
+fn mcp_schema_brief(schema: string): string {
+    if (schema.len() < 3 || schema == "{}") return "";
+    let v = json.parse(schema);
+    if (!v.ok() || !v.is_object()) return "";
+    let props = v.has("properties") ? v.get("properties") : json.object();
+    if (!props.is_object()) return "";
+    let req = v.has("required") ? v.get("required") : json.array();
+    let keys = props.keys();
+    if (len(keys) == 0) return "";
+    let s = "{";
+    for (i, len(keys)) {
+        if (i > 0) s = s + ", ";
+        let k = keys[i];
+        let p = props.get(k);
+        let typ = p.is_object() && p.has("type") ? p.get("type").as_string() : "any";
+        let need = false;
+        if (req.ok() && req.is_array()) {
+            for (j, req.len()) if (req.get(j).as_string() == k) need = true;
+        }
+        s = s + "\"" + k + "\": " + typ + (need ? " (required)" : "");
+        if (s.len() > 180) { s = s + ", ..."; break; }
+    }
+    return s + "}";
+}
+
+// What the model is told about the servers that are up. Empty when none are.
+fn mcp_hint(): string {
+    if (len(mcp_tools) == 0) {
+        return "mcp_call is on, but no MCP server is running. Start Strata with --mcp pointing at an mcp.json.";
+    }
+    let s = "MCP servers are connected. Call mcp_call with server, tool, and arguments. Use the exact argument names. After an error, fix the call; never invent that it succeeded. Available:";
+    if (mcp_has_server("Roblox_Studio")) {
+        s = s + " Roblox Studio is connected. To put a script in the game, call Roblox_Studio/multi_edit (the script text goes in edits[].new_string). A lua code block does not change the place. Play and stop use start_stop_play with is_start true or false. Playtest tools need datamodel_type Client after play has started.";
+    }
+    for (t in mcp_tools) {
+        let desc = t.description;
+        if (desc.len() > 70) desc = desc.substring(0, 67) + "...";
+        s = s + " " + t.server + "/" + t.name;
+        if (desc.len() > 0) s = s + " (" + desc + ")";
+        let brief = mcp_schema_brief(t.schema);
+        if (brief.len() > 0) s = s + " args " + brief;
+        s = s + ".";
+    }
+    return s;
+}
+
+fn mcp_call(server0: string, tool0: string, args: Json): string {
+    let server = server0.trim();
+    let tool = tool0.trim();
+    let slash = server.index_of("/");
+    if (slash < 0) slash = server.index_of(".");
+    if (tool == "" && slash > 0) {
+        tool = server.substring(slash + 1, -1);
+        server = server.substring(0, slash);
+    }
+    if (server == "" || tool == "") return "error: mcp_call needs a server and a tool, such as server \"Roblox_Studio\" and tool \"multi_edit\"";
+    let si = -1;
+    for (i, len(mcp_servers)) {
+        if (mcp_servers[i].name == server && mcp_servers[i].proc > 0) { si = i; break; }
+    }
+    if (si < 0) {
+        if (len(mcp_servers) == 0) return "error: no MCP server is running (pass --mcp with an mcp.json, or put one in the shared folder)";
+        return "error: MCP server not running: " + server;
+    }
+    let params = json.object();
+    params.set("name", json.string(tool));
+    if (args.ok() && args.is_object()) params.set("arguments", args);
+    else params.set("arguments", json.object());
+    let resp = mcp_rpc(si, "tools/call", params, MCP_CALL_MS);
+    if (!resp.ok()) return "error: MCP bad response";
+    if (resp.has("error")) {
+        let e = resp.get("error");
+        if (e.is_object() && e.has("message")) return "error: MCP: " + e.get("message").as_string();
+        return "error: MCP: " + json.stringify(e);
+    }
+    if (!resp.has("result")) return "error: MCP: no result";
+    let result = resp.get("result");
+    let out = "";
+    if (result.has("content") && result.get("content").is_array()) {
+        let content = result.get("content");
+        for (i, content.len()) {
+            let c = content.get(i);
+            let typ = c.has("type") ? c.get("type").as_string() : "";
+            if (typ == "text" && c.has("text")) {
+                if (out.len() > 0) out = out + "\n";
+                out = out + c.get("text").as_string();
+            } else {
+                if (out.len() > 0) out = out + "\n";
+                out = out + json.stringify(c);
+            }
+        }
+    } else {
+        out = json.stringify(result);
+    }
+    if (result.has("isError") && result.get("isError").as_bool()) out = "error: " + out;
+    if (out.len() == 0) out = "(empty MCP result)";
+    if (out.len() > 50000) out = out.substring(0, 50000) + "\n... (truncated)";
+    return out;
+}
+
+fn mcp_env_apply(conf: Json, saved: *[]string): bool {
+    if (!conf.has("env") || !conf.get("env").is_object()) return false;
+    let e = conf.get("env");
+    let keys = e.keys();
+    for (i, len(keys)) {
+        (*saved).push(keys[i]);
+        (*saved).push(os.getenv(keys[i]));
+        os.setenv(keys[i], e.get(keys[i]).as_string());
+    }
+    return len(keys) > 0;
+}
+
+fn mcp_env_restore(saved: []string) {
+    let i = 0;
+    while (i + 1 < len(saved)) {
+        if (saved[i + 1].len() == 0) os.unsetenv(saved[i]);
+        else os.setenv(saved[i], saved[i + 1]);
+        i = i + 2;
+    }
+}
+
+fn mcp_start_server(name: string, command: string, args_json: Json, cwd: string): bool {
+    let cmdline = mcp_build_cmdline(command, args_json);
+    let proc = st_mcp_start(cmdline, cwd);
+    if (proc == 0) {
+        io.eprintln("mcp: failed to start " + name + " (" + command + ")");
+        return false;
+    }
+    let s = McpServer { name: name, command: command, proc: proc, next_id: 1 };
+    mcp_servers.push(s);
+    let si = len(mcp_servers) - 1;
+    if (!mcp_initialize(si)) {
+        io.eprintln("mcp: " + name + " did not answer initialize");
+        st_mcp_kill(proc);
+        let dead = mcp_servers[si];
+        dead.proc = 0;
+        mcp_servers[si] = dead;
+        return false;
+    }
+    mcp_refresh_tools(si);
+    return true;
+}
+
+fn mcp_find_config(given: string, project: string): string {
+    if (given.len() > 0 && file.isfile(given) == 1) return given;
+    if (project.len() > 0) {
+        let a = file.join(file.join(project, ".kraken"), "mcp.json");
+        if (file.isfile(a) == 1) return a;
+        let b = file.join(project, "mcp.json");
+        if (file.isfile(b) == 1) return b;
+    }
+    let exe = os.exe_dir();
+    if (exe.len() > 0) {
+        let e = file.join(exe, "mcp.json");
+        if (file.isfile(e) == 1) return e;
+    }
+    let app = os.config_dir();
+    if (app.len() > 0) {
+        let c = file.join(file.join(app, "KrakenCode"), "mcp.json");
+        if (file.isfile(c) == 1) return c;
+        let d = file.join(file.join(app, "Strata"), "mcp.json");
+        if (file.isfile(d) == 1) return d;
+    }
+    return "";
+}
+
+fn mcp_boot_object(servers: Json, cwd: string) {
+    let keys = servers.keys();
+    for (i, len(keys)) {
+        let k = keys[i];
+        let conf = servers.get(k);
+        if (!conf.is_object()) {
+            io.eprintln("mcp: " + k + " is not an object");
+            continue;
+        }
+        if (conf.has("disabled") && conf.get("disabled").as_bool()) continue;
+        if (conf.has("url")) {
+            io.eprintln("mcp: " + k + " uses a url (stdio command/args only)");
+            continue;
+        }
+        if (!conf.has("command")) {
+            io.eprintln("mcp: " + k + " has no command");
+            continue;
+        }
+        let command = conf.get("command").as_string();
+        let args = conf.has("args") ? conf.get("args") : json.array();
+        let saved: []string;
+        mcp_env_apply(conf, &saved);
+        let started = mcp_start_server(k, command, args, cwd);
+        mcp_env_restore(saved);
+        if (started) {
+            let n = 0;
+            for (t in mcp_tools) if (t.server == k) n++;
+            io.eprintln("mcp +" + k + " (" + (string)n + " tools)");
+        }
+    }
+}
+
+fn mcp_boot(given: string, project: string) {
+    if (mcp_booted) return;
+    mcp_booted = true;
+    mcp_servers = [];
+    mcp_tools = [];
+    let path = mcp_find_config(given, project);
+    if (path.len() == 0) {
+        if (given.len() > 0) io.eprintln("mcp: no such file " + given);
+        else io.eprintln("mcp: no mcp.json found (--mcp, the shared folder, or KrakenCode/Strata config)");
+        return;
+    }
+    let raw = file.read(path);
+    if (raw.len() >= 3 && raw[0] == '\xEF' && raw[1] == '\xBB' && raw[2] == '\xBF') raw = raw.substring(3, -1);
+    let root = json.parse(raw);
+    if (!root.ok() || !root.is_object() || !root.has("mcpServers") || !root.get("mcpServers").is_object()) {
+        io.eprintln("mcp: " + path + " has no mcpServers object");
+        return;
+    }
+    io.eprintln("mcp config " + path);
+    mcp_boot_object(root.get("mcpServers"), project);
+}
+
+fn mcp_shutdown() {
+    for (i, len(mcp_servers)) {
+        if (mcp_servers[i].proc > 0) st_mcp_kill(mcp_servers[i].proc);
+    }
+    st_mcp_kill_all();
+    mcp_servers = [];
+    mcp_tools = [];
+    mcp_booted = false;
+}

@@ -169,6 +169,13 @@ int       st_env_int(const char* name, int fallback);  /* integer environment va
  * killed with everything it started after timeout_ms. */
 const char* st_run(const char* cmd, const char* cwd, int timeout_ms, int max_out);
 int       st_run_exit(void);                     /* its exit code; -1 timed out, -2 did not start */
+/* A long-lived process for MCP stdio: newline-delimited JSON on stdin/stdout.
+ * st_mcp_start returns a 1-based id, or 0 if it could not start. stderr is discarded. */
+int         st_mcp_start(const char* cmdline, const char* cwd);
+int         st_mcp_write(int id, const char* data, int n);          /* bytes written, 0 on failure */
+const char* st_mcp_readline(int id, int timeout_ms);                /* one line, "" on timeout or EOF */
+void        st_mcp_kill(int id);
+void        st_mcp_kill_all(void);
 const char* st_realpath(const char* path);       /* canonical path with links resolved, "" if missing */
 const char* st_fmt_num(double x);                /* %.15g */
 int       st_utc_offset_min(void);               /* local time minus UTC */
