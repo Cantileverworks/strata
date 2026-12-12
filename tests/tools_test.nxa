@@ -163,6 +163,12 @@ fn main(args: []string): int {
     check("named none", json.stringify(tools.named_targets(&c, "What is 2.5 times e.g. 3? nope.txt")), "[]");
     check("named folder", json.stringify(tools.named_targets(&c, "open `native/strata_native.h`, please")), "[{\"arguments\":{\"path\":\"native/strata_native.h\"},\"name\":\"read_file\"}]");
     check("named off", json.stringify(tools.named_targets(&dc, "https://example.com")), "[]");
+    check("named folder list", json.stringify(tools.named_targets(&c, "What is in native/ ?")), "[{\"arguments\":{\"path\":\"native/\"},\"name\":\"list_files\"}]");
+    let tdir = file.join(os.cwd(), "tests");
+    check("named absolute outside", json.stringify(tools.named_targets(&c, "Open and read " + tdir)), "[{\"arguments\":{\"path\":\"" + tdir.replace("\\", "\\\\") + "\"},\"name\":\"list_files\"}]");
+    has("outside says how", tools.list_files(&c, tdir), "start Strata with --tools-dir");
+    check("named absolute missing", json.stringify(tools.named_targets(&c, "read D:/no/such/place_xyz")), "[]");
+    check("named root alone", json.stringify(tools.named_targets(&c, "see / and C:/")), "[]");
     // write_file, edit_file: in a fresh folder of their own
     let wd = file.join(os.tempdir(), f"strata_write_test_{os.getpid()}");
     file.mkdir(wd);

@@ -85,7 +85,7 @@ The tools cover what small models get wrong on their own: arithmetic, counting l
 
 Two things are done before the model starts, because small models tend to get them wrong:
 
-- A web address or a shared file named in your message (`https://...`, `README.md`, `src/main.py`) is fetched or read. Otherwise they often answer about it from memory.
+- A web address, file or folder named in your message (`https://...`, `README.md`, `src/main.py`, `src/`, `D:/Projects/app`) is fetched, read or listed. Otherwise they often answer about it from memory or say they cannot open files. A path outside `--tools-dir` is not opened: the model is told why and how to share it.
 - A message that is a math expression is calculated exactly as typed. Otherwise they can drop brackets when copying it.
 
 This happens in the browser chat and the API.

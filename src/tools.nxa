@@ -533,7 +533,9 @@ priv fn resolve(c: *ToolCfg, p0: string): Result[string] {
     let real: string = st_realpath(cand);
     if (real == "") { return err("no such file or folder: " + p0); }
     for (r in c.roots) { if (same_or_under(real, r)) { return ok(real); } }
-    return err(p0 + " is outside the shared folder (" + c.roots[0] + ")");
+    let all = "";
+    for (r in c.roots) { if (all != "") { all += ","; } all += r; }
+    return err(p0 + " is outside the shared folder (" + c.roots[0] + "), so it was not opened. Tell the user: to share it, start Strata with --tools-dir \"" + all + "," + real + "\"");
 }
 
 // A message that is a math expression ("what is" and "?" aside): the
@@ -610,20 +612,28 @@ fn named_targets(c: *ToolCfg, text: string): Json {
             }
             continue;
         }
-        if (!c.files || is_absolute(w) || lw.contains("://")) { continue; }
-        // a file name: has a short extension, or a folder in it
+        if (!c.files || lw.contains("://") || len(c.roots) == 0) { continue; }
+        // a file or folder name: has a short extension, or a folder in it
         let dot = w.last_index_of(".");
         let ext = "";
         if (dot > 0) { ext = w.substring(dot + 1, -1); }
-        let looks = w.contains("/") || (len(ext) >= 1 && len(ext) <= 6);
-        if (!looks) { continue; }
-        let r = resolve(c, w);
-        if (!r.ok() || file.isfile(r.value()) == 0) { continue; }
+        let abs = is_absolute(w);
+        let looks = w.contains("/") || w.contains("\\") || (len(ext) >= 1 && len(ext) <= 6);
+        if (!looks || (abs && len(w) < 4)) { continue; }
+        // it must be there; a folder is listed, a file read. One outside the shared
+        // folder is still called, so the model gets the reason instead of refusing.
+        let cand = w;
+        if (!abs) { cand = file.join(c.roots[0], w); }
+        let real: string = st_realpath(cand);
+        if (real == "") { continue; }
+        let tool = "read_file";
+        if (file.isdir(real) == 1) { tool = "list_files"; }
+        else if (file.isfile(real) == 0) { continue; }
         seen.push(w);
         let a = json.object();
         a.set("path", json.string(w));
         let call = json.object();
-        call.set("name", json.string("read_file"));
+        call.set("name", json.string(tool));
         call.set("arguments", a);
         out.push(call);
     }
