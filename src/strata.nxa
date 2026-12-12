@@ -2102,7 +2102,9 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
         if (tools.write_intent(&srv.tc, umsg) || said_yes) {
             g.force.push("write_file");
             if (builtin.contains("edit_file") && tools.whole_file_target(umsg) == "") { g.force.push("edit_file"); }
-            io.eprintln(term.dim("  the message asks to write a file: the reply begins with a write_file or edit_file call"));
+            // a file named too: write_file makes its folders, so no folder-only call
+            if (builtin.contains("make_folder") && tools.whole_file_target(umsg) == "" && !tools.names_file(umsg)) { g.force.push("make_folder"); }
+            io.eprintln(term.dim("  the message asks to write: the reply begins with a write_file, edit_file or make_folder call"));
         }
     }
     while (true) {

@@ -504,7 +504,7 @@ function messageEl(chat, m, idx) {
 const STEP = { calculate: "Calculated", get_time: "Checked the time", list_files: "Listed", read_file: "Read",
   fetch_url: "Fetched", run_code: "Ran", search_page: "Searched", read_part: "Read",
   convert_units: "Converted", date_calc: "Worked out", count_text: "Counted", web_search: "Searched the web for",
-  wikipedia: "Looked up", weather: "Checked the weather in", write_file: "Wrote", edit_file: "Edited" };
+  wikipedia: "Looked up", weather: "Checked the weather in", write_file: "Wrote", edit_file: "Edited", make_folder: "Made folder" };
 function stepHtml(s) {
   const a = s.arguments || {};
   let what = a.expression || a.path || a.url || (a.language ? a.language + " code" : "") || a.query || a.topic || a.place || "";

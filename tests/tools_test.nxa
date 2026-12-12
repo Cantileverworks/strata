@@ -104,7 +104,7 @@ fn main(args: []string): int {
     let tk = tkr.value();
     tools.fit_context(&c, 4096);   // parts of 819 tokens
     has("summary", tools.summary(&c), "run_code");
-    if (tools.defs(&c).len() != 16) { io.println("FAIL defs count"); fails++; }
+    if (tools.defs(&c).len() != 17) { io.println("FAIL defs count"); fails++; }
     has("list", tools.list_files(&c, "."), "tools.nxa");
     has("list sub", tools.list_files(&c, "native"), "strata_native.c");
     // a long file: stored, in parts of whole lines
@@ -223,6 +223,18 @@ fn main(args: []string): int {
     if (!tools.write_intent(&w, "Create a file called shopping.txt with 5 groceries")) { io.println("FAIL intent create"); fails++; }
     if (!tools.write_intent(&w, "Write a Python script that prints hi")) { io.println("FAIL intent script"); fails++; }
     if (!tools.write_intent(&w, "Create a readme in there about the fact that this directory will be about using strata")) { io.println("FAIL intent readme"); fails++; }
+    if (!tools.write_intent(&w, "Make a folder inside of that directory called Tests")) { io.println("FAIL intent folder"); fails++; }
+    if (tools.names_file("Make a folder inside of C:\\Users\\Zachary\\Desktop\\Strata-Tests called Tests")) { io.println("FAIL folder only names a file"); fails++; }
+    if (!tools.names_file("Make a folder called notes with a file inside it named ideas.md")) { io.println("FAIL folder and file"); fails++; }
+    has("folder made", tools.make_folder(&w, "Tests"), "Made the folder ");
+    if (file.isdir(file.join(wd, "Tests")) == 0) { io.println("FAIL folder not on disk"); fails++; }
+    has("folder exists", tools.make_folder(&w, "Tests/"), "already exists; nothing was changed");
+    has("folder nested", tools.make_folder(&w, "a/b/c"), "Made the folder ");
+    if (file.isdir(file.join(wd, "a/b/c")) == 0) { io.println("FAIL nested folder not on disk"); fails++; }
+    has("folder dotdot", tools.make_folder(&w, "../evil_dir"), "leaves the shared folder");
+    has("folder git", tools.make_folder(&w, ".git/x"), "not written");
+    has("folder on file", tools.make_folder(&w, "notes.txt"), "is a file");
+    has("folder empty", tools.make_folder(&w, " "), "give a folder name");
     for (y in ["Yes please.", "yes", "Sure, go ahead", "ok do it", "y"]) { if (!tools.affirmative(y)) { io.println("FAIL yes: " + y); fails++; } }
     for (n in ["No thanks", "yes but don't save it yet", "Not now", "What would it say?"]) { if (tools.affirmative(n)) { io.println("FAIL not yes: " + n); fails++; } }
     if (!tools.offers_write(&w, "Here is the README.\n\nWould you like me to create this README file for you and save it in the specified directory?")) { io.println("FAIL offer"); fails++; }

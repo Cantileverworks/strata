@@ -96,7 +96,7 @@ fn names(c: *ToolCfg): []string {
     if (c.clock) { n.push("get_time"); n.push("date_calc"); }
     if (c.text) { n.push("count_text"); }
     if (c.files) { n.push("list_files"); n.push("read_file"); }
-    if (c.write) { n.push("write_file"); n.push("edit_file"); }
+    if (c.write) { n.push("write_file"); n.push("edit_file"); n.push("make_folder"); }
     if (c.web) { n.push("fetch_url"); n.push("web_search"); n.push("wikipedia"); n.push("weather"); }
     if (c.files || c.web) { n.push("read_part"); n.push("search_page"); }
     if (c.code) { n.push("run_code"); }
@@ -162,8 +162,10 @@ fn defs(c: *ToolCfg): Json {
     if (c.write) {
         a.push(def("write_file", "Create a text file in the shared folder (folders are made as needed). An existing file is only replaced with mode overwrite, or added to with mode append; the old version is kept as a backup.",
             "{\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"a file relative to the shared folder, such as notes/todo.txt\"}, \"content\": {\"type\": \"string\", \"description\": \"the whole text of the file\"}, \"mode\": {\"enum\": [\"create\", \"overwrite\", \"append\"], \"description\": \"create (the default) fails if the file exists\"}}, \"required\": [\"path\", \"content\"]}"));
-        a.push(def("edit_file", "Change part of a text file in the shared folder: replace one exact piece of its text (it must appear once) with new text. Read the file first to copy the text exactly.",
+        a.push(def("edit_file", "Change part of a text file in the shared folder: replace one exact piece of its text (it must appear once) with new text. Read the file first to copy the text exactly. To add lines at the end, use write_file with mode append instead.",
             "{\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"find\": {\"type\": \"string\", \"description\": \"the exact text to replace, as it is in the file\"}, \"replace\": {\"type\": \"string\", \"description\": \"the new text (empty to delete)\"}}, \"required\": [\"path\", \"find\", \"replace\"]}"));
+        a.push(def("make_folder", "Make a folder (and the folders above it, as needed).",
+            "{\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"the folder, such as notes or src/tests\"}}, \"required\": [\"path\"]}"));
     }
     if (c.web) {
         a.push(def("fetch_url", "Fetch a web page (http or https) and return its text. A long page is stored whole, in parts: you get the first part and an outline, and read_part gives the others.",
@@ -201,7 +203,7 @@ fn hint(names: []string): string {
     if (names.contains("count_text")) { uses.push("counting letters or words"); }
     if (names.contains("web_search")) { uses.push("news, recent events and facts you are not sure of"); }
     if (names.contains("weather")) { uses.push("the weather"); }
-    if (names.contains("write_file")) { uses.push("making or changing a file"); }
+    if (names.contains("write_file")) { uses.push("making or changing a file or folder"); }
     if (names.contains("run_code")) { uses.push("running code"); }
     if (len(uses) > 0) {
         s += " (";
@@ -289,6 +291,7 @@ fn run(c: *ToolCfg, tk: *Tokenizer, name: string, args: Json): string {
     if (name == "wikipedia") { return wikipedia(c, tk, arg(args, "topic")); }
     if (name == "weather") { return weather(arg(args, "place")); }
     if (name == "write_file") { return write_file(c, arg(args, "path"), arg(args, "content"), arg(args, "mode")); }
+    if (name == "make_folder") { return make_folder(c, arg(args, "path")); }
     if (name == "edit_file") {
         let rp = arg(args, "replace");
         if (!args.has("replace") && args.has("new")) { rp = arg(args, "new"); }
@@ -770,6 +773,14 @@ fn write_intent(c: *ToolCfg, text: string): bool {
         if (low.contains(v)) { verb = true; }
     }
     if (!verb) { return false; }
+    for (n in [" folder ", " subfolder ", " directory ", " dir "]) { if (low.contains(n)) { return true; } }
+    return names_file(text);
+}
+
+// Whether a message names a file: "file", "script", "readme"... or a file name
+// with a short extension (not a web address). A folder-only request does not.
+fn names_file(text: string): bool {
+    let low = " " + text.lower().replace("\n", " ").replace(",", " ").replace(".", " . ").replace("?", " ? ") + " ";
     for (n in [" file ", " script ", " readme ", " document ", " doc "]) { if (low.contains(n)) { return true; } }
     // a file name: a word with a short extension, not a web address
     for (w0 in text.replace("\n", " ").replace("`", " ").replace("\"", " ").replace("'", " ").replace(",", " ").split(" ")) {
@@ -2368,6 +2379,23 @@ priv fn make_dirs(full: string): bool {
     if (!make_dirs(dir)) { return false; }
     file.mkdir(dir);
     return file.isdir(dir) == 1;
+}
+
+// Makes a folder, and the folders above it. The same rules as a file in it:
+// inside a folder the tools may write to (or the user is asked), no .., no .git.
+fn make_folder(c: *ToolCfg, path0: string): string {
+    let p = path0.trim().replace("\\", "/");
+    while (len(p) > 1 && p.ends_with("/")) { p = p.substring(0, len(p) - 1); }
+    if (p == "" || p == ".") { return "error: give a folder name, such as notes"; }
+    let probe = p + "/.keep";
+    let tr = write_target(c, probe);
+    if (!tr.ok()) { return "error: " + tr.error().replace(probe, p); }
+    let full = parent_of(tr.value());
+    if (file.isdir(full) == 1) { return "The folder " + full + " already exists; nothing was changed."; }
+    if (file.isfile(full) == 1) { return "error: " + full + " is a file"; }
+    if (!ask_user(c, "Make folder", full, "Make folder " + p + "?")) { return "the user chose not to make " + p; }
+    if (!make_dirs(tr.value()) || file.isdir(full) == 0) { return "error: cannot make the folder " + full; }
+    return "Made the folder " + full;
 }
 
 // A copy of what is about to be replaced; its path, or "".
