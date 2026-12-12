@@ -872,6 +872,7 @@ struct Server {
     jc: long;            // JSON checker for constrained sampling (built on first use)
     jc_path: string;     // the model it was built for
     tc: ToolCfg;         // built-in tools (--tools)
+    pending: []string;   // folders the model was refused and the user may allow: "r <path>" / "w <path>"
 }
 
 
@@ -1799,6 +1800,51 @@ fn extra_for(g: *Gen, tdefs: Json, builtin: []string, tc: *ToolCfg): string {
     return extra;
 }
 
+// A folder the last tool call was refused for, as {"folder", "write"} for the
+// step the page shows (it then asks the user), or null. It is kept in
+// srv.pending: only such folders can be allowed through /api/strata/allow.
+fn take_ask(srv: *Server): Json {
+    if (len(srv.tc.asked) == 0) { return json.null(); }
+    let k = srv.tc.asked[len(srv.tc.asked) - 1];
+    for (x in srv.tc.asked) { if (!srv.pending.contains(x)) { srv.pending.push(x); } }
+    srv.tc.asked.clear();
+    let a = json.object();
+    a.set("folder", json.string(k.substring(2, -1)));
+    a.set("write", json.bool(k.starts_with("w ")));
+    io.eprintln(term.dim("  the user is asked to allow " + k.substring(2, -1)));
+    return a;
+}
+
+// POST /api/strata/allow {"folder", "write"}: the user allowed a folder the model
+// asked for, for reading only or for writing too, until Strata stops. Only
+// Strata's own chat page may send it (its Origin is this server), and only for a
+// folder a tool call was refused for: another site or program in the browser
+// cannot widen what the tools reach.
+fn handle_allow(srv: *Server, req: HttpRequest, j: Json): int {
+    let o = api.header(req, "Origin");
+    let h = api.header(req, "Host");
+    if (o == "" || h == "" || o != "http://" + h || !api.local_origin(o)) {
+        return api.reply_error(req, 403, "only Strata's chat page can allow a folder");
+    }
+    let folder = j.get("folder").as_string();
+    let write = j.has("write") && j.get("write").is_bool() && j.get("write").as_bool();
+    if (!srv.pending.contains("r " + folder) && !srv.pending.contains("w " + folder)) {
+        return api.reply_error(req, 403, "the model has not asked for that folder");
+    }
+    let r = tools.allow(&srv.tc, folder, write);
+    if (!r.ok()) { return api.reply_error(req, 400, r.error()); }
+    let keep: []string;
+    for (x in srv.pending) { if (x != "r " + folder && x != "w " + folder) { keep.push(x); } }
+    srv.pending = keep;
+    let how = "reading";
+    if (write) { how = "reading and writing"; }
+    io.eprintln(term.dim("  the user allowed " + how + " " + r.value()));
+    let out = json.object();
+    out.set("folder", json.string(r.value()));
+    out.set("write", json.bool(write));
+    return api.reply_json(req, 200, out);
+}
+
 // A streamed chunk saying a built-in tool ran: {"name", "arguments", "result"}
 // under message.strata_tool (Ollama) or delta.strata_tool (OpenAI).
 fn tool_chunk(kind: int, name: string, id: string, u: Json): string {
@@ -2017,6 +2063,8 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
                 u.set("name", json.string(tn));
                 u.set("arguments", f.get("arguments"));
                 u.set("result", json.string(res));
+                let ask = take_ask(srv);
+                if (ask.is_object()) { u.set("ask", ask); }
                 used.push(u);
                 if (streaming) { api.send(&st, tool_chunk(kind, name, id, u)); }
             }
@@ -2112,6 +2160,8 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
             u.set("name", json.string(tn));
             u.set("arguments", f.get("arguments"));
             u.set("result", json.string(res));
+            let ask = take_ask(srv);
+            if (ask.is_object()) { u.set("ask", ask); }
             used.push(u);
             if (streaming && !api.send(&st, tool_chunk(kind, name, id, u))) { oc.reason = "disconnected"; }
         }
@@ -2401,6 +2451,12 @@ fn handle(srv: *Server, req: HttpRequest): int {
         if (path == "/v1/chat/completions") { kind = K_OAI_CHAT; }
         if (path == "/v1/completions") { kind = K_OAI_TEXT; }
         return handle_generate(srv, req, j, kind);
+    }
+    if (path == "/api/strata/allow") {
+        if (m != "POST") { return api.reply_error(req, 405, "use POST"); }
+        let j: Json = json.parse(req.body);
+        if (!j.ok() || !j.is_object()) { return api.reply_error(req, 400, "the body must be a JSON object"); }
+        return handle_allow(srv, req, j);
     }
     let embeds = ["/api/embed", "/api/embeddings", "/v1/embeddings"];
     if (embeds.contains(path)) { return api.reply_error(req, 501, "embeddings are not supported by Strata yet"); }

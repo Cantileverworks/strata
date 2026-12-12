@@ -41,6 +41,8 @@ struct ToolCfg {
     web: bool;
     code: bool;
     roots: []string;     // folders the file tools may read (canonical paths)
+    read_roots: []string;   // folders the user allowed for reading only, while Strata runs
+    asked: []string;     // folders a call was refused for: "r <path>" or "w <path>"; the server asks the user
     confirm: bool;       // ask before running code (the terminal chat)
     part_tokens: int = 800;   // a stored page's part (fit_context sets it)
 }
@@ -223,6 +225,11 @@ fn folder_note(c: *ToolCfg): string {
     if (len(c.roots) > 1) {
         s += " You may also use";
         for (i, len(c.roots)) { if (i > 0) { if (i > 1) { s += ","; } s += " " + c.roots[i]; } }
+        s += ".";
+    }
+    if (len(c.read_roots) > 0) {
+        s += " The user also let you read (not write):";
+        for (i, len(c.read_roots)) { if (i > 0) { s += ","; } s += " " + c.read_roots[i]; }
         s += ".";
     }
     let names = file.list(dir);
@@ -532,10 +539,70 @@ priv fn resolve(c: *ToolCfg, p0: string): Result[string] {
     if (!is_absolute(p)) { cand = file.join(c.roots[0], p); }
     let real: string = st_realpath(cand);
     if (real == "") { return err("no such file or folder: " + p0); }
-    for (r in c.roots) { if (same_or_under(real, r)) { return ok(real); } }
-    let all = "";
-    for (r in c.roots) { if (all != "") { all += ","; } all += r; }
-    return err(p0 + " is outside the shared folder (" + c.roots[0] + "), so it was not opened. Tell the user: to share it, start Strata with --tools-dir \"" + all + "," + real + "\"");
+    if (under_any(real, c.roots) || under_any(real, c.read_roots)) { return ok(real); }
+    let g = outside(c, p0, real, false);
+    if (!g.ok()) { return err(g.error()); }
+    return ok(real);
+}
+
+priv fn under_any(p: string, roots: []string): bool {
+    for (r in roots) { if (same_or_under(p, r)) { return true; } }
+    return false;
+}
+
+// The folder to ask the user for: the path itself if it is a folder, otherwise
+// the deepest folder above it that exists.
+priv fn ask_folder(cand: string): string {
+    let d = cand;
+    if (file.isdir(d) == 0) { d = parent_of(d); }
+    while (d != "" && file.isdir(d) == 0) { d = parent_of(d); }
+    if (d == "") { return ""; }
+    let real: string = st_realpath(d);
+    return real;
+}
+
+priv fn drive_root(p: string): bool {
+    if (p == "/" || p == "\\") { return true; }
+    return len(p) <= 3 && len(p) >= 2 && p[1] == ':';
+}
+
+// A path outside every folder the tools may use. The terminal chat asks the user
+// right away (ok: allowed). Otherwise the folder is noted in c.asked, for the
+// server to ask the user, and the call is refused with a reason the model can pass on.
+priv fn outside(c: *ToolCfg, p0: string, cand: string, write: bool): Result[void] {
+    let verb = "opened";
+    let want = "read";
+    if (write) { verb = "written"; want = "read and write"; }
+    let folder = ask_folder(cand);
+    if (folder == "" || drive_root(folder)) {
+        return err(p0 + " is outside the folders you may use, so it was not " + verb + ". Only a folder can be allowed, not a whole drive: tell the user to name a folder.");
+    }
+    if (c.confirm) {
+        let body = "The model wants to " + want + " files in:\n  " + folder + "\nIt is outside the shared folder (" + c.roots[0] + ").";
+        if (ask_user(c, "Folder access", body, "Allow it while this chat runs?")) {
+            let a = allow(c, folder, write);
+            if (a.ok()) { return ok(); }
+        }
+        return err(p0 + " is outside the shared folder, and the user said no. Do not try again.");
+    }
+    let key = "r " + folder;
+    if (write) { key = "w " + folder; }
+    if (!c.asked.contains(key)) { c.asked.push(key); }
+    return err(p0 + " is outside the folders you may use, so it was not " + verb + ". The user is being asked whether to allow " + folder + ": tell them in one short sentence, and that you will go on once they allow it.");
+}
+
+// Lets the tools use one more folder until Strata stops: for reading only, or
+// for reading and writing too (write tools and run_code then work there).
+fn allow(c: *ToolCfg, path: string, write: bool): Result[string] {
+    let real: string = st_realpath(path.trim());
+    if (real == "" || file.isdir(real) == 0) { return err("no such folder: " + path); }
+    if (drive_root(real)) { return err("a whole drive is not shared; choose a folder in it"); }
+    if (write) {
+        if (!under_any(real, c.roots)) { c.roots.push(real); }
+    } else if (!under_any(real, c.roots) && !under_any(real, c.read_roots)) {
+        c.read_roots.push(real);
+    }
+    return ok(real);
 }
 
 // A message that is a math expression ("what is" and "?" aside): the
@@ -2198,17 +2265,20 @@ priv fn write_target(c: *ToolCfg, p0: string): Result[string] {
     if (file.isfile(cand) == 1) {
         // an existing file (or a link to one): where it really is
         let real: string = st_realpath(cand);
-        for (r in c.roots) { if (same_or_under(real, r)) { return ok(real); } }
-        return err(p0 + " is outside the shared folder (" + c.roots[0] + ")");
+        if (under_any(real, c.roots)) { return ok(real); }
+        let g = outside(c, p0, real, true);
+        if (!g.ok()) { return err(g.error()); }
+        return ok(real);
     }
     // a new file: the deepest folder that exists must be inside a shared one
     let dir = parent_of(cand);
     while (dir != "" && file.isdir(dir) == 0) { dir = parent_of(dir); }
     if (dir == "") { return err("no such folder for " + p0); }
     let real: string = st_realpath(dir);
-    let inside = false;
-    for (r in c.roots) { if (same_or_under(real, r)) { inside = true; } }
-    if (!inside) { return err(p0 + " is outside the shared folder (" + c.roots[0] + ")"); }
+    if (!under_any(real, c.roots)) {
+        let g = outside(c, p0, real, true);
+        if (!g.ok()) { return err(g.error()); }
+    }
     let rest = cand.substring(len(dir), -1);
     return ok(real + rest);
 }

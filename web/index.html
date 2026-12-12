@@ -145,6 +145,10 @@ dialog h2 { margin: 0 0 14px; font-size: 17px; }
 .field .range { display: flex; align-items: center; gap: 10px; }
 .field input[type=range] { flex: 1; accent-color: var(--accent); }
 .dialog-row { display: flex; gap: 8px; justify-content: space-between; margin-top: 18px; }
+.dialog-row .end { display: flex; gap: 8px; }
+#askFolder p { margin: 0 0 10px; font-size: 14px; }
+#askPath { display: block; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; font-size: 13px; word-break: break-all; margin-bottom: 10px; }
+#askFolder .help { font-size: 12px; color: var(--fg3); }
 
 #toast { position: fixed; bottom: 90px; left: 50%; transform: translateX(-50%); background: var(--fg); color: var(--bg); padding: 8px 14px; border-radius: 8px; font-size: 13px; opacity: 0; pointer-events: none; transition: opacity .2s; }
 #toast.show { opacity: .92; }
@@ -218,6 +222,21 @@ dialog h2 { margin: 0 0 14px; font-size: 17px; }
     <div class="dialog-row">
       <button id="clearAll" class="btn danger" type="button">Delete all chats</button>
       <button class="btn primary" value="ok">Done</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="askFolder">
+  <form method="dialog">
+    <h2>Allow folder access?</h2>
+    <p id="askText"></p>
+    <code id="askPath"></code>
+    <p class="help">It is outside the folder Strata was started with. Allowing it lasts until Strata stops. Strata never deletes files, and it backs up whatever it replaces.</p>
+    <div class="dialog-row">
+      <button class="btn" value="no">Don't allow</button>
+      <span class="end">
+        <button id="askRead" class="btn" value="read">Allow reading</button>
+        <button id="askWrite" class="btn" value="write">Allow reading and writing</button>
+      </span>
     </div>
   </form>
 </dialog>
@@ -496,7 +515,8 @@ function stepHtml(s) {
   const src = ((s.result || "").match(/^(?:Page|Parts of page|No part of page) \S+ \((.*?)\)/) || [])[1];
   if (s.name === "search_page") what = (src || "page " + (a.page || "")) + " for \u201c" + (a.words || a.query || "") + "\u201d";
   if (s.name === "read_part") what = "part " + (a.part || "") + " of " + (src || "page " + (a.page || ""));
-  const label = (STEP[s.name] || s.name) + (what ? " " + what : "") + (s.name === "list_files" && !a.path ? " the folder" : "");
+  const label = s.ask ? "Needs permission: " + s.ask.folder
+    : (STEP[s.name] || s.name) + (what ? " " + what : "") + (s.name === "list_files" && !a.path ? " the folder" : "");
   let code = s.name === "run_code" && a.code ? esc(a.code) + "\n\n→ " : "";
   if (s.name === "write_file" && a.content) code = esc(a.content) + "\n\n→ ";
   if (s.name === "edit_file") code = esc("- " + String(a.find || "").split("\n").join("\n- ") + "\n+ " + String(a.replace || "").split("\n").join("\n+ ")) + "\n\n→ ";
@@ -682,6 +702,7 @@ async function reply(chat) {
   save();
   render();
   const slow = setTimeout(() => { msg.slow = true; scheduleLive(); }, 1500);
+  let ask = null;   // a folder the model was refused: the user is asked once the reply ends
   const opts = { temperature: +state.settings.temperature };
   if (+state.settings.num_predict > 0) opts.num_predict = +state.settings.num_predict;
   try {
@@ -711,7 +732,11 @@ async function reply(chat) {
         const j = JSON.parse(line);
         if (j.error) throw new Error(j.error);
         if (j.message && j.message.content) { msg.content += j.message.content; msg.slow = false; }
-        if (j.message && j.message.strata_tool) { (msg.steps = msg.steps || []).push(j.message.strata_tool); msg.slow = false; }
+        if (j.message && j.message.strata_tool) {
+          (msg.steps = msg.steps || []).push(j.message.strata_tool);
+          if (j.message.strata_tool.ask) ask = j.message.strata_tool.ask;
+          msg.slow = false;
+        }
         if (j.done) msg.stats = fmtStats(j) + (j.done_reason === "length" ? " · stopped at the length limit" : "");
         scheduleLive();
       }
@@ -729,7 +754,38 @@ async function reply(chat) {
     save();
     render();
     refreshStatus();
+    if (ask && !msg.stopped && !msg.error) askFolder(chat, msg, ask);
   }
+}
+
+// The model asked for a folder outside the shared one: ask the user. If they
+// allow it, Strata is told and the answer is made again, now with access.
+function askFolder(chat, msg, a) {
+  const d = $("#askFolder");
+  $("#askText").textContent = a.write ? "The model wants to read and write files in:" : "The model wants to read files in:";
+  $("#askPath").textContent = a.folder;
+  $("#askRead").className = "btn" + (a.write ? "" : " primary");
+  $("#askWrite").className = "btn" + (a.write ? " primary" : "");
+  d.returnValue = "";
+  d.onclose = async () => {
+    const v = d.returnValue;
+    if (v !== "read" && v !== "write") return;
+    try {
+      const r = await fetch("/api/strata/allow", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ folder: a.folder, write: v === "write" }),
+      });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+      toast((v === "write" ? "Reading and writing allowed: " : "Reading allowed: ") + j.folder);
+      if (!busy && chat.messages[chat.messages.length - 1] === msg) regenerate(chat);
+    } catch (e) {
+      toast("Not allowed: " + (e.message || e));
+    }
+  };
+  d.showModal();
+  (a.write ? $("#askWrite") : $("#askRead")).focus();
 }
 
 function stop() { if (busy) busy.ctrl.abort(); }

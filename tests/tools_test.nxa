@@ -139,9 +139,9 @@ fn main(args: []string): int {
     has("same file again", tools.read_file(&c, &tk, "strata.nxa"), "page p1 ");
     has("read", tools.read_file(&c, &tk, "tools.nxa"), "Built-in tools");
     let win = os.path_sep() == "\\";
-    has("escape", tools.read_file(&c, &tk, "../nexapkg.json"), "outside the shared folder");
-    if (win) { has("escape abs", tools.read_file(&c, &tk, "C:/Windows/win.ini"), "outside the shared folder"); }
-    else { has("escape abs", tools.read_file(&c, &tk, "/etc/hostname"), "outside the shared folder"); }
+    has("escape", tools.read_file(&c, &tk, "../nexapkg.json"), "outside the folders you may use");
+    if (win) { has("escape abs", tools.read_file(&c, &tk, "C:/Windows/win.ini"), "outside the folders you may use"); }
+    else { has("escape abs", tools.read_file(&c, &tk, "/etc/hostname"), "outside the folders you may use"); }
     has("missing", tools.read_file(&c, &tk, "nope.txt"), "no such file");
     has("binary", tools.read_file(&c, &tk, "native/vk_shaders.inc"), "");
     has("not dir", tools.list_files(&c, "chat.nxa"), "is a file");
@@ -166,7 +166,7 @@ fn main(args: []string): int {
     check("named folder list", json.stringify(tools.named_targets(&c, "What is in native/ ?")), "[{\"arguments\":{\"path\":\"native/\"},\"name\":\"list_files\"}]");
     let tdir = file.join(os.cwd(), "tests");
     check("named absolute outside", json.stringify(tools.named_targets(&c, "Open and read " + tdir)), "[{\"arguments\":{\"path\":\"" + tdir.replace("\\", "\\\\") + "\"},\"name\":\"list_files\"}]");
-    has("outside says how", tools.list_files(&c, tdir), "start Strata with --tools-dir");
+    has("outside asks", tools.list_files(&c, tdir), "The user is being asked whether to allow");
     check("named absolute missing", json.stringify(tools.named_targets(&c, "read D:/no/such/place_xyz")), "[]");
     check("named root alone", json.stringify(tools.named_targets(&c, "see / and C:/")), "[]");
     // write_file, edit_file: in a fresh folder of their own
@@ -195,8 +195,8 @@ fn main(args: []string): int {
     check("real backslash n kept", file.read(file.join(wd, "str.py")), "print(\"a\\nb\")");
     has("dotdot", tools.write_file(&w, "../evil.txt", "x", ""), "leaves the shared folder");
     has("dotdot deep", tools.write_file(&w, "a/../../evil.txt", "x", ""), "leaves the shared folder");
-    if (win) { has("absolute out", tools.write_file(&w, "C:/Windows/Temp/strata_evil.txt", "x", ""), "outside the shared folder"); }
-    else { has("absolute out", tools.write_file(&w, "/tmp/strata_evil.txt", "x", ""), "outside the shared folder"); }
+    if (win) { has("absolute out", tools.write_file(&w, "C:/Windows/Temp/strata_evil.txt", "x", ""), "outside the folders you may use"); }
+    else { has("absolute out", tools.write_file(&w, "/tmp/strata_evil.txt", "x", ""), "outside the folders you may use"); }
     has("git", tools.write_file(&w, ".git/config", "x", ""), "not written");
     has("folder", tools.write_file(&w, "a", "x", ""), "is a folder");
     has("bad mode", tools.write_file(&w, "z.txt", "x", "delete"), "mode is create");
@@ -233,6 +233,29 @@ fn main(args: []string): int {
     has("edit outside", tools.edit_file(&w, "../x.txt", "a", "b"), "leaves the shared folder");
     has("write in names", tools.summary(&w), "write_file, edit_file");
     let ro: ToolCfg = tools.parse("files", wd).value();
+    // a folder outside: refused and asked about; the user may allow reading, or writing too
+    let od = file.join(os.tempdir(), f"strata_other_test_{os.getpid()}");
+    file.mkdir(od);
+    file.write(file.join(od, "x.txt"), "outside text");
+    let gc: ToolCfg = tools.parse("files,write", wd).value();
+    has("outside read refused", tools.read_file(&gc, &tk, file.join(od, "x.txt")), "so it was not opened");
+    check("asked once", f"{len(gc.asked)}", "1");
+    if (!gc.asked[0].starts_with("r ") || !gc.asked[0].ends_with(f"strata_other_test_{os.getpid()}")) { io.println("FAIL asked: " + gc.asked[0]); fails++; }
+    tools.read_file(&gc, &tk, file.join(od, "x.txt"));
+    check("asked not repeated", f"{len(gc.asked)}", "1");
+    if (!tools.allow(&gc, od, false).ok()) { io.println("FAIL allow read"); fails++; }
+    has("read after allow", tools.read_file(&gc, &tk, file.join(od, "x.txt")), "outside text");
+    has("read only note", tools.folder_note(&gc), "The user also let you read (not write):");
+    has("read only no write", tools.write_file(&gc, file.join(od, "y.txt"), "y", ""), "so it was not written");
+    if (!gc.asked[len(gc.asked) - 1].starts_with("w ")) { io.println("FAIL write ask: " + gc.asked[len(gc.asked) - 1]); fails++; }
+    if (!tools.allow(&gc, od, true).ok()) { io.println("FAIL allow write"); fails++; }
+    has("write after allow", tools.write_file(&gc, file.join(od, "y.txt"), "y", ""), "Created");
+    let drv = "C:/";
+    if (!win) { drv = "/"; }
+    has("no whole drive", tools.allow(&gc, drv, false).error(), "whole drive");
+    if (win) { has("drive not asked", tools.list_files(&gc, drv), "not a whole drive"); }   // "/" alone means the shared folder
+    file.remove(file.join(od, "x.txt"));
+    file.remove(file.join(od, "y.txt"));
     let fnote = tools.folder_note(&ro);
     has("folder path", fnote, "Your current folder is " + ro.roots[0] + "; relative paths start there.");
     has("folder names", fnote, "notes.txt");
