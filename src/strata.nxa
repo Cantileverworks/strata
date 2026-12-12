@@ -1484,6 +1484,36 @@ fn ensure_jc(srv: *Server) {
 
 // Runs the prompt text and samples a reply. With a stream, pieces go out as they
 // are made (held back only while they could be the start of a stop string).
+// Up to `most` tokens that may come next, guessed from the text so far
+// (prompt lookup): the last time the newest 3 (else 2) tokens, ending with
+// `next`, were seen, what followed them. Copies of code, file text and
+// names already in the conversation are guessed right; costs nothing when wrong
+// but a slightly larger batch.
+fn draft(toks: *[]int, next: int, most: int): []int {
+    let out: []int;
+    let n = len(*toks);
+    for (g in [3, 2]) {
+        if (n < g + 1) { continue; }
+        // the pattern: the last g-1 tokens of toks, then next
+        let i = n - g - 1;   // a match ends at i + g - 1 < n - 1: at least one token follows it
+        while (i >= 0) {
+            let ok = (*toks)[i + g - 1] == next;
+            let j = 0;
+            while (ok && j < g - 1) {
+                if ((*toks)[i + j] != (*toks)[n - (g - 1) + j]) { ok = false; }
+                j++;
+            }
+            if (ok) {
+                let at = i + g;
+                while (at < n && len(out) < most) { out.push((*toks)[at]); at++; }
+                return out;
+            }
+            i--;
+        }
+    }
+    return out;
+}
+
 fn complete(srv: *Server, text: string, g: *Gen, kind: int, name: string, id: string, st: *Stream, streaming: bool): Outcome {
     let e = &srv.e;
     let out = Outcome { reason: "stop" };
@@ -1558,11 +1588,32 @@ fn complete(srv: *Server, text: string, g: *Gen, kind: int, name: string, id: st
     let first = true;
     let t1: float = st_now_ms();
     let n = 0;
+    // drafted tokens (prompt lookup): the cache holds [x, d0..dk-1] from vbase,
+    // and row vpos of logits_all is what the model says after the last
+    // accepted one. A sample equal to the draft is kept without computing
+    // anything; the first that differs ends the draft, and the cache is cut
+    // back to it. The samples are the ones plain decoding would draw.
+    let spec = st_env_int("STRATA_SPEC", 1) == 1;
+    let dr: []int;
+    let vbase = -1;
+    let vpos = 0;
+    let dlen = 3;   // a batch of 4 costs about what 1 does (8 cost 2.4x, and lost more often)
+    let lg = e.m.logits;
+    let recent: []int;
     out.reason = "length";
     while (n < n_max) {
-        if (jc_on && st_json_mask(srv.jc, e.m.logits, e.m.vocab) == 0) { out.reason = "stop"; break; }
-        tokenizer.ban(&e.tk, e.m.logits);
-        let id2 = sampler.sample(&s, e.m.logits, e.m.vocab, &e.kv.tokens);
+        let rp = &e.kv.tokens;
+        if (vbase >= 0) {
+            recent.clear();
+            let upto = vbase + 1 + vpos;
+            let from = upto - 256;
+            if (from < 0) { from = 0; }
+            for (i, upto - from) { recent.push(e.kv.tokens[from + i]); }
+            rp = &recent;
+        }
+        if (jc_on && st_json_mask(srv.jc, lg, e.m.vocab) == 0) { out.reason = "stop"; break; }
+        tokenizer.ban(&e.tk, lg);
+        let id2 = sampler.sample(&s, lg, e.m.vocab, rp);
         if (tokenizer.is_stop(&e.tk, id2)) { out.reason = "stop"; break; }
         all += tokenizer.detok_push(&e.tk, &d, id2);
         n++;
@@ -1622,6 +1673,32 @@ fn complete(srv: *Server, text: string, g: *Gen, kind: int, name: string, id: st
             first = false;
             emitted = safe;
         }
+        if (vbase >= 0 && vpos < len(dr) && id2 == dr[vpos]) {   // the draft was right: already computed
+            vpos++;
+            lg = model.logits_row(&e.m, vpos);
+            continue;
+        }
+        if (vbase >= 0) {   // a different token, or the draft is used up
+            kvcache.truncate(&e.kv, vbase + 1 + vpos);
+            vbase = -1;
+        }
+        dr.clear();
+        if (spec && n + 1 < n_max && e.kv.n + 1 + 8 < max_ctx) { dr = draft(&e.kv.tokens, id2, dlen); }
+        if (len(dr) > 0) {
+            let batch = [id2];
+            for (t in dr) { batch.push(t); }
+            vbase = e.kv.n;
+            vpos = 0;
+            if (!model.eval_all(&e.m, &e.kv, batch)) {
+                vbase = -1;
+                out.reason = "length";
+                if (gpu_failed(e)) { out.error = "the GPU failed: " + gpu_error(); }
+                break;
+            }
+            lg = model.logits_row(&e.m, 0);
+            continue;
+        }
+        lg = e.m.logits;
         let one = [id2];
         if (!model.eval(&e.m, &e.kv, one, false)) {
             out.reason = "length";
@@ -1629,6 +1706,8 @@ fn complete(srv: *Server, text: string, g: *Gen, kind: int, name: string, id: st
             break;
         }
     }
+    // drafted tokens past the reply's end leave the cache
+    if (vbase >= 0 && e.kv.n > vbase + 1 + vpos) { kvcache.truncate(&e.kv, vbase + 1 + vpos); }
     // with tools the handler sends the rest, once the calls are taken out
     if (streaming && !g.tools && out.reason != "disconnected" && len(all) > emitted) {
         api.send(st, chunk_for(kind, name, id, all.substring(emitted, -1), first));
