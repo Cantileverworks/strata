@@ -42,6 +42,7 @@ struct ToolCfg {
     code: bool;
     roots: []string;     // folders the file tools may read (canonical paths)
     read_roots: []string;   // folders the user allowed for reading only, while Strata runs
+    cwd: string;         // where relative paths start: the last folder the user allowed, else roots[0]
     asked: []string;     // folders a call was refused for: "r <path>" or "w <path>"; the server asks the user
     confirm: bool;       // ask before running code (the terminal chat)
     part_tokens: int = 800;   // a stored page's part (fit_context sets it)
@@ -220,16 +221,21 @@ fn hint(names: []string): string {
 // the file tools, and run_code's working folder, start here.
 fn folder_note(c: *ToolCfg): string {
     if (!(c.files || c.write || c.code) || len(c.roots) == 0) { return ""; }
-    let dir = c.roots[0];
+    let dir = base(c);
     let s = "You are running on the user's computer. Your current folder is " + dir + "; relative paths start there.";
-    if (len(c.roots) > 1) {
+    let others: []string;
+    for (r in c.roots) { if (r != dir) { others.push(r); } }
+    if (len(others) > 0) {
         s += " You may also use";
-        for (i, len(c.roots)) { if (i > 0) { if (i > 1) { s += ","; } s += " " + c.roots[i]; } }
+        for (i, len(others)) { if (i > 0) { s += ","; } s += " " + others[i]; }
         s += ".";
     }
-    if (len(c.read_roots) > 0) {
+    let ro: []string;
+    for (r in c.read_roots) { if (r != dir) { ro.push(r); } }
+    if (under_any(dir, c.read_roots) && !under_any(dir, c.roots)) { s += " You may read it but not write to it."; }
+    if (len(ro) > 0) {
         s += " The user also let you read (not write):";
-        for (i, len(c.read_roots)) { if (i > 0) { s += ","; } s += " " + c.read_roots[i]; }
+        for (i, len(ro)) { if (i > 0) { s += ","; } s += " " + ro[i]; }
         s += ".";
     }
     let names = file.list(dir);
@@ -251,6 +257,15 @@ fn folder_note(c: *ToolCfg): string {
     }
     if (len(all) > shown_n) { s += f" and {len(all) - shown_n} more"; }
     return s + ".";
+}
+
+// Context a call's result and the answer after it need: a line for tools that
+// answer briefly (a write, a sum, a date), a stored part's worth for those that
+// bring text back (files, pages, searches, code output).
+fn room_needed(c: *ToolCfg, name: string): int {
+    let big = ["read_file", "list_files", "fetch_url", "web_search", "wikipedia", "read_part", "search_page", "run_code", "weather"];
+    if (big.contains(name)) { return c.part_tokens + 256; }
+    return 256;
 }
 
 // What a call already made in this answer gets instead of running again, and
@@ -536,13 +551,47 @@ priv fn resolve(c: *ToolCfg, p0: string): Result[string] {
     let p = p0.trim();
     if (p == "" || p == "/" || p == "\\") { p = "."; }
     let cand = p;
-    if (!is_absolute(p)) { cand = file.join(c.roots[0], p); }
+    if (!is_absolute(p)) { cand = file.join(base(c), p); }
     let real: string = st_realpath(cand);
     if (real == "") { return err("no such file or folder: " + p0); }
     if (under_any(real, c.roots) || under_any(real, c.read_roots)) { return ok(real); }
     let g = outside(c, p0, real, false);
     if (!g.ok()) { return err(g.error()); }
     return ok(real);
+}
+
+// The folder a conversation is about: of the folders the user allowed while
+// Strata runs, the one its text names last ("" when it names none). Each chat
+// gets its own: one about Desktop/notes does not move another chat there.
+fn conversation_folder(c: *ToolCfg, text: string): string {
+    let t = text.lower().replace("\\", "/");
+    let best = "";
+    let at = -1;
+    let granted: []string;
+    for (i, len(c.roots)) { if (i > 0) { granted.push(c.roots[i]); } }
+    for (r in c.read_roots) { granted.push(r); }
+    for (r in granted) {
+        let f = r.lower().replace("\\", "/");
+        while (f.ends_with("/")) { f = f.substring(0, len(f) - 1); }
+        let k = t.last_index_of(f);
+        if (k < 0) { continue; }
+        let e = k + len(f);
+        if (e < len(t)) {
+            let ch = t[e];
+            if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.') {
+                if (!(ch == '.' && (e + 1 >= len(t) || t[e + 1] == ' ' || t[e + 1] == '\n'))) { continue; }
+            }
+        }
+        if (k > at || (k == at && len(r) > len(best))) { at = k; best = r; }
+    }
+    return best;
+}
+
+// Where relative paths start: the folder the conversation is about (set per
+// request from conversation_folder), else the first shared folder.
+fn base(c: *ToolCfg): string {
+    if (c.cwd != "") { return c.cwd; }
+    return c.roots[0];
 }
 
 priv fn under_any(p: string, roots: []string): bool {
@@ -602,6 +651,7 @@ fn allow(c: *ToolCfg, path: string, write: bool): Result[string] {
     } else if (!under_any(real, c.roots) && !under_any(real, c.read_roots)) {
         c.read_roots.push(real);
     }
+    c.cwd = real;   // what the user is working on now: relative paths go there
     return ok(real);
 }
 
@@ -690,7 +740,7 @@ fn named_targets(c: *ToolCfg, text: string): Json {
         // it must be there; a folder is listed, a file read. One outside the shared
         // folder is still called, so the model gets the reason instead of refusing.
         let cand = w;
-        if (!abs) { cand = file.join(c.roots[0], w); }
+        if (!abs) { cand = file.join(base(c), w); }
         let real: string = st_realpath(cand);
         if (real == "") { continue; }
         let tool = "read_file";
@@ -720,7 +770,7 @@ fn write_intent(c: *ToolCfg, text: string): bool {
         if (low.contains(v)) { verb = true; }
     }
     if (!verb) { return false; }
-    if (low.contains(" file ") || low.contains(" file ? ") || low.contains(" script ")) { return true; }
+    for (n in [" file ", " script ", " readme ", " document ", " doc "]) { if (low.contains(n)) { return true; } }
     // a file name: a word with a short extension, not a web address
     for (w0 in text.replace("\n", " ").replace("`", " ").replace("\"", " ").replace("'", " ").replace(",", " ").split(" ")) {
         let w = w0.trim();
@@ -739,6 +789,34 @@ fn write_intent(c: *ToolCfg, text: string): bool {
         }
         if (ok_ext && letter) { return true; }
     }
+    return false;
+}
+
+// A short yes: "yes", "Yes please.", "sure, go ahead", "ok do it".
+fn affirmative(text: string): bool {
+    let low = " " + text.lower().replace(",", " ").replace(".", " ").replace("!", " ").replace("\n", " ") + " ";
+    if (len(text.trim()) > 60) { return false; }
+    for (n in [" no ", " not ", " don't ", " dont ", " never ", " wait "]) { if (low.contains(n)) { return false; } }
+    for (y in [" yes ", " yeah ", " yep ", " yup ", " sure ", " ok ", " okay ", " go ahead ", " do it ", " please do ", " y ", " absolutely ", " of course ", " sounds good "]) {
+        if (low.trim().starts_with(y.trim()) || low.contains(y)) { return true; }
+    }
+    return false;
+}
+
+// A reply that ends by offering to write a file ("Would you like me to create
+// this README file...?"): a yes to it asks for the write.
+fn offers_write(c: *ToolCfg, text: string): bool {
+    if (!c.write) { return false; }
+    let t = text.lower();
+    if (len(t) > 400) { t = t.substring(len(t) - 400, -1); }
+    if (!t.contains("?")) { return false; }
+    let ask = false;
+    for (a in ["would you like", "shall i", "should i", "do you want", "want me to", "like me to"]) { if (t.contains(a)) { ask = true; } }
+    if (!ask) { return false; }
+    let verb = false;
+    for (v in ["create", "save", "write", "make", "add", "update", "apply"]) { if (t.contains(v)) { verb = true; } }
+    if (!verb) { return false; }
+    for (n in ["file", "readme", "script", "document", "folder", "directory", ".md", ".txt", ".py"]) { if (t.contains(n)) { return true; } }
     return false;
 }
 
@@ -2260,7 +2338,7 @@ priv fn write_target(c: *ToolCfg, p0: string): Result[string] {
         if (part.lower() == ".git") { return err("files in .git are not written"); }
     }
     let cand = p;
-    if (!is_absolute(p)) { cand = file.join(c.roots[0], p); }
+    if (!is_absolute(p)) { cand = file.join(base(c), p); }
     if (file.isdir(cand) == 1) { return err(p0 + " is a folder"); }
     if (file.isfile(cand) == 1) {
         // an existing file (or a link to one): where it really is
@@ -2356,7 +2434,7 @@ fn write_file(c: *ToolCfg, path: string, content0: string, mode0: string): strin
     let exists = file.isfile(full) == 1;
     let name = path.trim().replace("\\", "/");
     if (exists && mode == "create") {
-        return "error: " + name + " already exists (" + size_text(file.size(full)) + "). Call write_file again with mode overwrite to replace it or append to add to it, or use edit_file to change part of it.";
+        return "error: " + full + " already exists (" + size_text(file.size(full)) + "), so nothing was written. Do not replace it unless the user asked to replace that file: if it is the wrong place, write to the folder the user means with a full path; to add to it use mode append or edit_file; mode overwrite replaces it.";
     }
     let verb = "Write";
     if (mode == "append" && exists) { verb = "Append"; }
@@ -2506,7 +2584,7 @@ priv fn run_code_once(c: *ToolCfg, lang0: string, code: string, ask: bool): stri
         cmd = "sh " + quote(path);
     }
     let cwd = os.cwd();
-    if (len(c.roots) > 0) { cwd = c.roots[0]; }
+    if (len(c.roots) > 0) { cwd = base(c); }
     let out: string = st_run(cmd, cwd, RUN_TIMEOUT_MS, RUN_MAX_OUT);
     let code_n = st_run_exit();
     file.remove(path);

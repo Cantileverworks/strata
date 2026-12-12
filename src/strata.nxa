@@ -679,7 +679,7 @@ fn cmd_chat(o: *Opts): Result[void] {
                     let key = tools.call_key(tn, f.get("arguments"));
                     let res = "";
                     if (rounds >= MAX_TOOL_ROUNDS) { res = tools.NO_MORE; }
-                    else if (e.kv.n > e.kv.cfg.max_ctx * 2 / 3) { res = tools.NO_ROOM; }
+                    else if (e.kv.n + tools.room_needed(&tc, tn) > e.kv.cfg.max_ctx) { res = tools.NO_ROOM; }
                     else if (made.contains(key)) { res = tools.REPEATED; }
                     else {
                         made.push(key);
@@ -2001,6 +2001,11 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
             return api.reply_error(req, 400, "suffix (fill-in-the-middle) is not supported");
         }
     } else {
+        // relative paths start in the allowed folder this chat names last, if any
+        let all_text = "";
+        let ms = j.get("messages");
+        if (ms.is_array()) { for (k, ms.len()) { all_text += content_text(ms.get(k).get("content")) + "\n"; } }
+        srv.tc.cwd = tools.conversation_folder(&srv.tc, all_text);
         let r = render_chat(&e.tp, j.get("messages"), extra_for(&g, tdefs, builtin, &srv.tc));
         if (!r.ok()) { return api.reply_error(req, 400, r.error()); }
         text = r.value();
@@ -2076,17 +2081,25 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
     // Asked to make or change a file, small models often show the new text
     // instead of writing it: the first reply is then a write_file or edit_file call.
     // (the user's message: the last one, or the one before the files it named were read)
+    // A short yes to a reply that offered to write a file asks for it too.
     let umsg = "";
+    let offer = "";
     if (msgs.is_array() && round <= 1) {
         let k = msgs.len() - 1;
         while (k >= 0 && msgs.get(k).get("role").as_string() != "user") {
             let rl = msgs.get(k).get("role").as_string();
             if (rl != "tool" && !(rl == "assistant" && round == 1)) { k = -1; } else { k--; }
         }
-        if (k >= 0) { umsg = content_text(msgs.get(k).get("content")); }
+        if (k >= 0) {
+            umsg = content_text(msgs.get(k).get("content"));
+            let b = k - 1;
+            while (b >= 0 && msgs.get(b).get("role").as_string() == "tool") { b--; }
+            if (b >= 0 && msgs.get(b).get("role").as_string() == "assistant") { offer = content_text(msgs.get(b).get("content")); }
+        }
     }
     if (builtin.contains("write_file") && umsg != "") {
-        if (tools.write_intent(&srv.tc, umsg)) {
+        let said_yes = offer != "" && tools.affirmative(umsg) && tools.offers_write(&srv.tc, offer);
+        if (tools.write_intent(&srv.tc, umsg) || said_yes) {
             g.force.push("write_file");
             if (builtin.contains("edit_file") && tools.whole_file_target(umsg) == "") { g.force.push("edit_file"); }
             io.eprintln(term.dim("  the message asks to write a file: the reply begins with a write_file or edit_file call"));
@@ -2119,10 +2132,10 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
         rp_calls = theirs;
         // the client's own calls go back to it; so does a reply cut short
         if (mine.len() == 0 || theirs.len() > 0 || o1.reason != "stop" || last) { break; }
-        // no more tools once the conversation fills two thirds of the context:
-        // the rest is room for the results already in and the answer
-        let full = o1.prompt_total + o1.gen_n > e.kv.cfg.max_ctx * 2 / 3;
-        let limit = round >= MAX_TOOL_ROUNDS || full;
+        // a call runs only if its result and the answer still fit in the context
+        // (results already in this round count against it, about 3 bytes a token)
+        let left = e.kv.cfg.max_ctx - (o1.prompt_total + o1.gen_n);
+        let limit = round >= MAX_TOOL_ROUNDS;
         let am = json.object();
         am.set("role", json.string("assistant"));
         am.set("content", json.string(rp_content));
@@ -2133,6 +2146,7 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
             let tn = f.get("name").as_string();
             let key = tools.call_key(tn, f.get("arguments"));
             let res = "";
+            let full = left < tools.room_needed(&srv.tc, tn);
             if (full) { res = tools.NO_ROOM; }
             else if (limit) { res = tools.NO_MORE; }
             else if (made.contains(key)) { res = tools.REPEATED; }
@@ -2144,6 +2158,7 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
                 let tms: float = st_now_ms() - t1;
                 let targs = json.stringify(f.get("arguments"));
                 io.eprintln(term.dim(f"  tool {tn}({targs}): {len(res)} bytes in {tms:.0} ms"));
+                left -= len(res) / 3 + 16;
             }
             let tm = json.object();
             tm.set("role", json.string("tool"));

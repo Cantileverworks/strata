@@ -177,7 +177,7 @@ fn main(args: []string): int {
     let w = wr.value();
     has("create", tools.write_file(&w, "notes.txt", "one\ntwo\n", ""), "Created notes.txt (8 B, 2 lines)");
     check("created text", file.read(file.join(wd, "notes.txt")), "one\ntwo\n");
-    has("exists", tools.write_file(&w, "notes.txt", "x", ""), "already exists (8 B). Call write_file again with mode overwrite");
+    has("exists", tools.write_file(&w, "notes.txt", "x", ""), "notes.txt already exists (8 B), so nothing was written. Do not replace it unless the user asked");
     check("not replaced", file.read(file.join(wd, "notes.txt")), "one\ntwo\n");
     has("append", tools.write_file(&w, "notes.txt", "three", "append"), "Added 5 bytes to notes.txt");
     check("appended", file.read(file.join(wd, "notes.txt")), "one\ntwo\nthree");
@@ -222,6 +222,12 @@ fn main(args: []string): int {
     if (!tools.write_intent(&w, "In hello.py, change the greeting to Howdy.")) { io.println("FAIL intent change"); fails++; }
     if (!tools.write_intent(&w, "Create a file called shopping.txt with 5 groceries")) { io.println("FAIL intent create"); fails++; }
     if (!tools.write_intent(&w, "Write a Python script that prints hi")) { io.println("FAIL intent script"); fails++; }
+    if (!tools.write_intent(&w, "Create a readme in there about the fact that this directory will be about using strata")) { io.println("FAIL intent readme"); fails++; }
+    for (y in ["Yes please.", "yes", "Sure, go ahead", "ok do it", "y"]) { if (!tools.affirmative(y)) { io.println("FAIL yes: " + y); fails++; } }
+    for (n in ["No thanks", "yes but don't save it yet", "Not now", "What would it say?"]) { if (tools.affirmative(n)) { io.println("FAIL not yes: " + n); fails++; } }
+    if (!tools.offers_write(&w, "Here is the README.\n\nWould you like me to create this README file for you and save it in the specified directory?")) { io.println("FAIL offer"); fails++; }
+    if (tools.offers_write(&w, "The folder is empty. Would you like to know more about it?")) { io.println("FAIL not offer"); fails++; }
+    if (tools.offers_write(&dc, "Would you like me to create this README file?")) { io.println("FAIL offer write off"); fails++; }
     if (tools.write_intent(&w, "How do I change hello.py?")) { io.println("FAIL intent how"); fails++; }
     if (tools.write_intent(&w, "What is in README.md?")) { io.println("FAIL intent question"); fails++; }
     if (tools.write_intent(&w, "Make me a sandwich")) { io.println("FAIL intent no file"); fails++; }
@@ -245,11 +251,19 @@ fn main(args: []string): int {
     check("asked not repeated", f"{len(gc.asked)}", "1");
     if (!tools.allow(&gc, od, false).ok()) { io.println("FAIL allow read"); fails++; }
     has("read after allow", tools.read_file(&gc, &tk, file.join(od, "x.txt")), "outside text");
-    has("read only note", tools.folder_note(&gc), "The user also let you read (not write):");
+    has("read only note", tools.folder_note(&gc), "You may read it but not write to it.");
     has("read only no write", tools.write_file(&gc, file.join(od, "y.txt"), "y", ""), "so it was not written");
     if (!gc.asked[len(gc.asked) - 1].starts_with("w ")) { io.println("FAIL write ask: " + gc.asked[len(gc.asked) - 1]); fails++; }
     if (!tools.allow(&gc, od, true).ok()) { io.println("FAIL allow write"); fails++; }
     has("write after allow", tools.write_file(&gc, file.join(od, "y.txt"), "y", ""), "Created");
+    has("relative goes to allowed", tools.write_file(&gc, "rel.txt", "r", ""), "Created");
+    check("relative landed there", file.read(file.join(od, "rel.txt")), "r");
+    has("note names allowed as current", tools.folder_note(&gc), f"strata_other_test_{os.getpid()}; relative paths start there.");
+    file.remove(file.join(od, "rel.txt"));
+    check("chat names folder", tools.conversation_folder(&gc, "What is inside of " + od.replace("\\", "/") + "? Then make a readme."), gc.roots[1]);
+    check("chat names folder at end", tools.conversation_folder(&gc, "Look in " + od + "."), gc.roots[1]);
+    check("chat names none", tools.conversation_folder(&gc, "What is 2 + 2?"), "");
+    check("chat longer name not it", tools.conversation_folder(&gc, "see " + od + "_old"), "");
     let drv = "C:/";
     if (!win) { drv = "/"; }
     has("no whole drive", tools.allow(&gc, drv, false).error(), "whole drive");
