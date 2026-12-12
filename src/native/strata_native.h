@@ -50,6 +50,7 @@ void      st_zero_f32(float* dst, int64_t n);
 /* ---- mapped files ---------------------------------------------------------- */
 uint8_t*  st_map(const char* path);          /* read-only map of a whole file, or NULL */
 int64_t   st_map_size(const uint8_t* base);
+void      st_map_trim(const uint8_t* base);
 void      st_unmap(uint8_t* base);
 float*    st_as_f32(uint8_t* p);             /* reinterpret helpers (Nexa has no pointer casts) */
 uint8_t*  st_f32_bytes(float* p);

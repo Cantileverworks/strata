@@ -240,6 +240,21 @@ uint8_t* st_map(const char* path) {
     return (uint8_t*)p;
 }
 
+/* Drops a mapping's pages from the process's working set (they stay in the
+ * OS file cache, and come back on the next read). For weights that were
+ * copied to the GPU and are read rarely or never after that. */
+void st_map_trim(const uint8_t* base) {
+    for (int i = 0; i < ST_MAX_MAPS; i++) {
+        if (g_maps[i].base != base) continue;
+#ifdef _WIN32
+        VirtualUnlock((LPVOID)base, (SIZE_T)g_maps[i].size);   /* unlocking unlocked pages trims them */
+#else
+        madvise((void*)base, (size_t)g_maps[i].size, MADV_DONTNEED);
+#endif
+        return;
+    }
+}
+
 int64_t st_map_size(const uint8_t* base) {
     for (int i = 0; i < ST_MAX_MAPS; i++) if (g_maps[i].base == base) return g_maps[i].size;
     return 0;

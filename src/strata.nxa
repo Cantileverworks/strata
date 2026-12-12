@@ -274,6 +274,10 @@ fn load_engine(o: *Opts): Result[Engine] {
         if (!r.ok()) { io.eprintln(term.dim("GPU: " + r.error() + "; running on the CPU")); }
     }
     model.cpu_repack(&m);
+    // the file's pages read for the upload (or replaced by repacked copies)
+    // leave the working set; what the CPU still reads comes back from the
+    // file cache on first use
+    if (st_env_int("STRATA_TRIM", 1) == 1) { st_map_trim(g.base); }
     let kv = kvcache.create(m.n_layers, m.n_kv, m.head_dim, cfg);
     let tp = chat.detect(&g);
     if (o.template != "") { tp = chat.by_name(o.template)?; }
