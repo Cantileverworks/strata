@@ -213,6 +213,39 @@ fn hint(names: []string): string {
     return s;
 }
 
+// Where the model is: the shared folder's full path and what is at its top, so it can
+// answer "where are you?" and name files without listing first. Relative paths in
+// the file tools, and run_code's working folder, start here.
+fn folder_note(c: *ToolCfg): string {
+    if (!(c.files || c.write || c.code) || len(c.roots) == 0) { return ""; }
+    let dir = c.roots[0];
+    let s = "You are running on the user's computer. Your current folder is " + dir + "; relative paths start there.";
+    if (len(c.roots) > 1) {
+        s += " You may also use";
+        for (i, len(c.roots)) { if (i > 0) { if (i > 1) { s += ","; } s += " " + c.roots[i]; } }
+        s += ".";
+    }
+    let names = file.list(dir);
+    names.sort();
+    let dirs: []string;
+    let files: []string;
+    for (n in names) {
+        if (n == "." || n == ".." || n == ".git") { continue; }
+        if (file.isdir(file.join(dir, n)) == 1) { dirs.push(n + "/"); } else { files.push(n); }
+    }
+    let all: []string;
+    for (d in dirs) { all.push(d); }
+    for (f in files) { all.push(f); }
+    if (len(all) == 0) { return s + " It is empty."; }
+    s += " It holds: ";
+    let shown_n = 0;
+    for (n in all) {
+        if (shown_n < 40) { if (shown_n > 0) { s += ", "; } s += n; shown_n++; }
+    }
+    if (len(all) > shown_n) { s += f" and {len(all) - shown_n} more"; }
+    return s + ".";
+}
+
 // What a call already made in this answer gets instead of running again, and
 // what calls get once the answer has used its tool rounds.
 let const REPEATED: string = "Not run again: this exact call was already made, and its result is above. Answer the user now with what you have.";

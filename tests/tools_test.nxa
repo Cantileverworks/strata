@@ -227,6 +227,15 @@ fn main(args: []string): int {
     has("edit outside", tools.edit_file(&w, "../x.txt", "a", "b"), "leaves the shared folder");
     has("write in names", tools.summary(&w), "write_file, edit_file");
     let ro: ToolCfg = tools.parse("files", wd).value();
+    let fnote = tools.folder_note(&ro);
+    has("folder path", fnote, "Your current folder is " + ro.roots[0] + "; relative paths start there.");
+    has("folder names", fnote, "notes.txt");
+    has("folders first", fnote, "It holds: ");
+    check("no folder note without file tools", tools.folder_note(&none), "");
+    let ed = file.join(wd, "empty_dir");
+    file.mkdir(ed);
+    let ec: ToolCfg = tools.parse("files", ed).value();
+    has("empty folder", tools.folder_note(&ec), "It is empty.");
     has("off by default", tools.run(&ro, &tk, "write_file", json.parse("{\"path\": \"x.txt\", \"content\": \"x\"}")), "there is no tool called write_file");
     has("local blocked", tools.fetch_url(&c, &tk, "http://127.0.0.1:11434/api/tags"), "not fetched");
     has("lan blocked", tools.fetch_url(&c, &tk, "http://192.168.1.1/"), "not fetched");

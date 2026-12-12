@@ -638,6 +638,8 @@ fn cmd_chat(o: *Opts): Result[void] {
             if (sys == "") { sys = e.tp.default_system; }
             if (sys != "") { sys += "\n\n"; }
             sys += tools_prompt(tdefs) + "\n\n" + tools.hint(tools.names(&tc));
+            let fnote = tools.folder_note(&tc);
+            if (fnote != "") { sys += "\n" + fnote; }
         }
         let text = chat.user_turn(&e.tp, sys, msg, first);
         if (pending_end) { text = chat.end_turn(&e.tp) + text; }
@@ -1782,12 +1784,16 @@ fn oai_calls(calls: Json, stream: bool): Json {
 let const MAX_TOOL_ROUNDS: int = 8;
 
 // What ends the system prompt: the tools, then a JSON schema to follow.
-fn extra_for(g: *Gen, tdefs: Json, builtin: []string): string {
+fn extra_for(g: *Gen, tdefs: Json, builtin: []string, tc: *ToolCfg): string {
     let extra = schema_prompt(g);
     if (g.tools) {
         if (extra != "") { extra = "\n\n" + extra; }
         let tp = tools_prompt(tdefs);
-        if (len(builtin) > 0) { tp += "\n\n" + tools.hint(builtin); }
+        if (len(builtin) > 0) {
+            tp += "\n\n" + tools.hint(builtin);
+            let fnote = tools.folder_note(tc);
+            if (fnote != "") { tp += "\n" + fnote; }
+        }
         extra = tp + extra;
     }
     return extra;
@@ -1949,7 +1955,7 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
             return api.reply_error(req, 400, "suffix (fill-in-the-middle) is not supported");
         }
     } else {
-        let r = render_chat(&e.tp, j.get("messages"), extra_for(&g, tdefs, builtin));
+        let r = render_chat(&e.tp, j.get("messages"), extra_for(&g, tdefs, builtin, &srv.tc));
         if (!r.ok()) { return api.reply_error(req, 400, r.error()); }
         text = r.value();
     }
@@ -2014,7 +2020,7 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
                 used.push(u);
                 if (streaming) { api.send(&st, tool_chunk(kind, name, id, u)); }
             }
-            let r2 = render_chat(&e.tp, msgs, extra_for(&g, tdefs, builtin));
+            let r2 = render_chat(&e.tp, msgs, extra_for(&g, tdefs, builtin, &srv.tc));
             if (r2.ok()) { text = r2.value(); }
             round = 1;
         }
@@ -2110,7 +2116,7 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
             if (streaming && !api.send(&st, tool_chunk(kind, name, id, u))) { oc.reason = "disconnected"; }
         }
         if (oc.reason == "disconnected") { break; }
-        let r2 = render_chat(&e.tp, msgs, extra_for(&g, tdefs, builtin));
+        let r2 = render_chat(&e.tp, msgs, extra_for(&g, tdefs, builtin, &srv.tc));
         if (!r2.ok()) { oc.error = r2.error(); break; }
         text = r2.value();
         round++;
