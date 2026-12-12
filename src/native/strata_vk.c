@@ -70,7 +70,7 @@ typedef struct {
 #define SV_MAX_ITEMS 512
 
 enum { P_MV = 0, P_MM = 8, P_RMSNORM = 16, P_ELT, P_ROPE, P_KV_STORE, P_ATTN, P_ATTN_MERGE, P_ATTN_D256, P_KV_STORE_Q8, P_ATTN_Q8, P_ATTN_Q8_D256, P_QUANT_ACT, P_ATTN_PF, P_ATTN_PF_Q8,
-       P_MMQ, P_MVQ = P_MMQ + 8, P_COUNT = P_MVQ + 8 };
+       P_MMQ, P_MVQ = P_MMQ + 8, P_MVQ8 = P_MVQ + 8, P_MVQ4 = P_MVQ8 + 8, P_COUNT = P_MVQ4 + 8 };
 
 /* Partial results of split attention (see sv_attention): made at init, since
  * buffers cannot be created while a command buffer is being recorded. */
@@ -85,6 +85,7 @@ static int64_t g_attn_part;
 static int64_t g_qx, g_qd;
 static int g_int8;              /* 1: use mmq for quantized weights */
 static int g_mvq = 1;           /* 1: and mvq for generation (STRATA_MVQ=0 turns it off) */
+static int g_mvq8 = 1;          /* 1: the 8-token mvq for 2..64 tokens (STRATA_MVQ8=0 turns it off) */
 static struct { int64_t x, x_off, cols; int n_tok, valid; } g_qc;
 static int g_vk_debug;
 static double g_prof_ms[64];
@@ -270,10 +271,11 @@ static int create_pipelines(void) {
         if (!strcmp(src->name, "quant_act")) slot = P_QUANT_ACT;
         if (!strcmp(src->name, "attn_pf")) slot = P_ATTN_PF;
         if (!strcmp(src->name, "attn_pf_q8")) slot = P_ATTN_PF_Q8;
-        if (!strncmp(src->name, "mmq_", 4) || !strncmp(src->name, "mvq_", 4)) {
+        if (!strncmp(src->name, "mmq_", 4) || !strncmp(src->name, "mvq_", 4) || !strncmp(src->name, "mvq8_", 5) || !strncmp(src->name, "mvq4_", 5)) {
             if (!V.has_dot) continue;
-            int base = src->name[1] == 'm' ? P_MMQ : P_MVQ;
-            for (int t = 0; type_names[t]; t++) if (!strcmp(src->name + 4, type_names[t])) slot = base + t;
+            int base = src->name[1] == 'm' ? P_MMQ : (src->name[3] == '8' ? P_MVQ8 : (src->name[3] == '4' ? P_MVQ4 : P_MVQ));
+            const char* tn = src->name + (src->name[3] == '_' ? 4 : 5);
+            for (int t = 0; type_names[t]; t++) if (!strcmp(tn, type_names[t])) slot = base + t;
         }
         if (slot < 0) continue;
         VkShaderModuleCreateInfo mci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
@@ -471,6 +473,7 @@ int sv_init(int device) {
         g_int8 = g_qx && g_qd;
     }
     g_mvq = !(getenv("STRATA_MVQ") && atoi(getenv("STRATA_MVQ")) == 0);
+    g_mvq8 = !(getenv("STRATA_MVQ8") && atoi(getenv("STRATA_MVQ8")) == 0);
     g_vk_debug = getenv("STRATA_VK_DEBUG") ? atoi(getenv("STRATA_VK_DEBUG")) : 0;
     if (!V.dummy) { V.ready = 0; return fail("out of device memory"); }
     return 1;
@@ -1029,7 +1032,7 @@ static void dispatch(int pipe, const int64_t* bufs, int nbuf, const void* pc, ui
                      uint32_t gx, uint32_t gy, uint32_t gz) {
     if (!V.recording || !V.pipes[pipe]) return;
     /* anything but a matmul may write the cached matmul input */
-    if (pipe != P_QUANT_ACT && !(pipe >= P_MV && pipe < P_MM + 8) && !(pipe >= P_MMQ && pipe < P_MVQ + 8)) g_qc.valid = 0;
+    if (pipe != P_QUANT_ACT && !(pipe >= P_MV && pipe < P_MM + 8) && !(pipe >= P_MMQ && pipe < P_MVQ4 + 8)) g_qc.valid = 0;
     VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
     ai.descriptorPool = V.dpool;
     ai.descriptorSetCount = 1;
@@ -1081,7 +1084,12 @@ void sv_matmul(int64_t w, int64_t rows, int64_t cols, int64_t x, int64_t x_off,
     if (slot < 0) return;
     uint32_t pc[8] = { (uint32_t)rows, (uint32_t)cols, (uint32_t)x_off, (uint32_t)y_off, (uint32_t)rows, (uint32_t)accumulate, (uint32_t)n_tok, 0 };
     int64_t bufs[3] = { w, x, y };
-    if (n_tok <= 4 && g_int8 && g_mvq && V.pipes[P_MVQ + slot] && (int64_t)n_tok * cols * 2 <= SV_XQ_BYTES) {
+    /* 2..64 tokens: the 8-token mat-vec, which reads each weight block once for
+     * up to 8 tokens (the prompt kernel works in 128-token tiles: ~13x one token
+     * for 8). STRATA_MVQ8=0 turns it off. */
+    int multi = g_mvq8 && V.pipes[P_MVQ8 + slot] && V.pipes[P_MVQ4 + slot];
+    int mv_max = multi ? 64 : 4;
+    if (n_tok <= mv_max && g_int8 && g_mvq && V.pipes[P_MVQ + slot] && (int64_t)n_tok * cols * 2 <= SV_XQ_BYTES) {
         /* int8 mat-vec: x quantized once (cached across the matmuls that share it) */
         if (!(g_qc.valid && g_qc.x == x && g_qc.x_off == x_off && g_qc.cols == cols && g_qc.n_tok == n_tok)) {
             uint32_t qp[2] = { (uint32_t)x_off, (uint32_t)(n_tok * cols / 32) };
@@ -1090,9 +1098,23 @@ void sv_matmul(int64_t w, int64_t rows, int64_t cols, int64_t x, int64_t x_off,
             dispatch(P_QUANT_ACT, qb, 3, qp, sizeof qp, (uint32_t)groups, 1, 1);
             g_qc.x = x; g_qc.x_off = x_off; g_qc.cols = cols; g_qc.n_tok = n_tok; g_qc.valid = 1;
         }
-        uint32_t mp[6] = { (uint32_t)rows, (uint32_t)cols, 0, (uint32_t)y_off, (uint32_t)rows, (uint32_t)accumulate };
         int64_t mb[4] = { w, g_qx, y, g_qd };
-        dispatch(P_MVQ + slot, mb, 4, mp, sizeof mp, (uint32_t)((rows + 3) / 4), 1, (uint32_t)n_tok);
+        if (n_tok == 1 || !multi) {
+            uint32_t mp[7] = { (uint32_t)rows, (uint32_t)cols, 0, (uint32_t)y_off, (uint32_t)rows, (uint32_t)accumulate, 1 };
+            dispatch(P_MVQ + slot, mb, 4, mp, sizeof mp, (uint32_t)((rows + 3) / 4), 1, (uint32_t)n_tok);
+        } else {
+            /* 8 tokens a pass; 4 or fewer left take the 4-token kernel (8 costs
+             * ~the same for 1 token as for 8) */
+            for (int t0 = 0; t0 < n_tok; ) {
+                int left = n_tok - t0;
+                int nt = left > 8 ? 8 : left;
+                int pipe = nt > 4 ? P_MVQ8 : P_MVQ4;
+                uint32_t mp[7] = { (uint32_t)rows, (uint32_t)cols, (uint32_t)(t0 * (cols / 32)), (uint32_t)(y_off + (int64_t)t0 * rows),
+                                   (uint32_t)rows, (uint32_t)accumulate, (uint32_t)nt };
+                dispatch(pipe + slot, mb, 4, mp, sizeof mp, (uint32_t)((rows + 3) / 4), 1, 1);
+                t0 += nt;
+            }
+        }
         if (y == x) g_qc.valid = 0;
     }
     else if (n_tok <= 4) dispatch(P_MV + slot, bufs, 3, pc, sizeof pc, (uint32_t)((rows + 3) / 4), 1, (uint32_t)n_tok);

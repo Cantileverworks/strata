@@ -6,11 +6,17 @@
 // a float dot. When the GPU runs at low clocks between the bursts of a model
 // split with the CPU, the float kernel was bound by those instructions.
 //
-// One warp computes NR = 4 rows; one token per z.
+// One warp computes NR = 4 rows; one token per z. Built with NT = 8, one warp
+// takes up to 8 tokens (pc.ntok) instead: each weight block is decoded once and
+// used for every token, so checking a few drafted tokens, or a short prompt,
+// costs about one read of the weights rather than one per token.
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_EXT_integer_dot_product : require
 
 #define NR 4
+#ifndef NT
+#define NT 1
+#endif
 layout(local_size_x = 32) in;
 
 layout(std430, binding = 0) readonly buffer W { uint w[]; };
@@ -27,19 +33,26 @@ layout(push_constant) uniform PC {
     uint y_off;      // in floats
     uint ld;         // y stride (floats) between tokens
     uint accumulate; // 1: y += result
+    uint ntok;       // NT > 1: tokens in this dispatch (1..NT)
 } pc;
 
-shared float red[NR][32];
+shared float red[NR * NT][32];
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint row0 = gl_WorkGroupID.x * NR;
-    uint t = gl_WorkGroupID.z;
-    uint xb = pc.x_blk + t * (pc.cols / 32u);    // this token's first x block
+#if NT == 1
+    uint t0 = gl_WorkGroupID.z;
+    uint nt = 1u;
+#else
+    uint t0 = 0u;
+    uint nt = pc.ntok;
+#endif
+    uint xstride = pc.cols / 32u;                 // x blocks per token
     uint rr[NR];
     [[unroll]] for (uint r = 0u; r < NR; r++) rr[r] = min(row0 + r, pc.rows - 1u);
-    float sum[NR];
-    [[unroll]] for (uint r = 0u; r < NR; r++) sum[r] = 0.0;
+    float sum[NR][NT];
+    [[unroll]] for (uint r = 0u; r < NR; r++) [[unroll]] for (uint t = 0u; t < NT; t++) sum[r][t] = 0.0;
     uint nb = pc.cols / 256u;
 
 #if TYPE == 12
@@ -49,10 +62,16 @@ void main() {
     uint c = jj >> 1, half_ = jj & 1u;
     uint s0 = 2u * c;
     for (uint b = lane >> 3; b < nb; b += 4u) {
-        uint k0 = xb + b * 8u + s0;               // x blocks of sub-blocks 2c, 2c+1
-        uvec4 xa = xq4[k0 * 2u + half_];
-        uvec4 xc = xq4[(k0 + 1u) * 2u + half_];
-        vec2 da = xd[k0], dc = xd[k0 + 1u];
+        uint kb = pc.x_blk + t0 * xstride + b * 8u + s0;   // token t0's x blocks of sub-blocks 2c, 2c+1
+        // each token's x for this block, loaded once for the NR rows
+        uvec4 xa[NT], xc[NT];
+        vec2 da[NT], dc[NT];
+        [[unroll]] for (uint t = 0u; t < NT; t++) {
+            uint k0 = kb + min(t, nt - 1u) * xstride;
+            xa[t] = xq4[k0 * 2u + half_];
+            xc[t] = xq4[(k0 + 1u) * 2u + half_];
+            da[t] = xd[k0]; dc[t] = xd[k0 + 1u];
+        }
         [[unroll]] for (uint r = 0u; r < NR; r++) {
             uint blk = (rr[r] * nb + b) * 9u;
             uvec4 hd = w4[blk];
@@ -72,14 +91,16 @@ void main() {
                 mn1 = ((e >> 12) & 0xFu) | ((m6 >> 14) & 3u) << 4;
             }
             uvec4 lo = q & 0x0F0F0F0Fu, hi = (q >> 4) & 0x0F0F0F0Fu;
-            int i0 = dotPacked4x8EXT(int(lo.x), int(xa.x)) + dotPacked4x8EXT(int(lo.y), int(xa.y))
-                   + dotPacked4x8EXT(int(lo.z), int(xa.z)) + dotPacked4x8EXT(int(lo.w), int(xa.w));
-            int i1 = dotPacked4x8EXT(int(hi.x), int(xc.x)) + dotPacked4x8EXT(int(hi.y), int(xc.y))
-                   + dotPacked4x8EXT(int(hi.z), int(xc.z)) + dotPacked4x8EXT(int(hi.w), int(xc.w));
-            float s = dm.x * (da.x * float(sc0) * float(i0) + dc.x * float(sc1) * float(i1));
-            // the mins: once per sub-block, with the whole x block's sum
-            if (half_ == 0u) s -= dm.y * (float(mn0) * da.y + float(mn1) * dc.y);
-            sum[r] += s;
+            [[unroll]] for (uint t = 0u; t < NT; t++) {
+                int i0 = dotPacked4x8EXT(int(lo.x), int(xa[t].x)) + dotPacked4x8EXT(int(lo.y), int(xa[t].y))
+                       + dotPacked4x8EXT(int(lo.z), int(xa[t].z)) + dotPacked4x8EXT(int(lo.w), int(xa[t].w));
+                int i1 = dotPacked4x8EXT(int(hi.x), int(xc[t].x)) + dotPacked4x8EXT(int(hi.y), int(xc[t].y))
+                       + dotPacked4x8EXT(int(hi.z), int(xc[t].z)) + dotPacked4x8EXT(int(hi.w), int(xc[t].w));
+                float s = dm.x * (da[t].x * float(sc0) * float(i0) + dc[t].x * float(sc1) * float(i1));
+                // the mins: once per sub-block, with the whole x block's sum
+                if (half_ == 0u) s -= dm.y * (float(mn0) * da[t].y + float(mn1) * dc[t].y);
+                sum[r][t] += s;
+            }
         }
     }
 #elif TYPE == 14
@@ -90,10 +111,15 @@ void main() {
     uint n = g >> 3, p = g & 7u;
     uint sh = 8u * (p >> 2);
     for (uint b = lane >> 4; b < nb; b += 2u) {
-        uint k0 = xb + b * 8u + n * 4u;
-        int x1 = int(xq[k0 * 8u + p]), x2 = int(xq[(k0 + 1u) * 8u + p]);
-        int x3 = int(xq[(k0 + 2u) * 8u + p]), x4 = int(xq[(k0 + 3u) * 8u + p]);
-        float d1 = xd[k0].x, d2 = xd[k0 + 1u].x, d3 = xd[k0 + 2u].x, d4 = xd[k0 + 3u].x;
+        uint kb = pc.x_blk + t0 * xstride + b * 8u + n * 4u;
+        int x1[NT], x2[NT], x3[NT], x4[NT];
+        float d1[NT], d2[NT], d3[NT], d4[NT];
+        [[unroll]] for (uint t = 0u; t < NT; t++) {
+            uint k0 = kb + min(t, nt - 1u) * xstride;
+            x1[t] = int(xq[k0 * 8u + p]); x2[t] = int(xq[(k0 + 1u) * 8u + p]);
+            x3[t] = int(xq[(k0 + 2u) * 8u + p]); x4[t] = int(xq[(k0 + 3u) * 8u + p]);
+            d1[t] = xd[k0].x; d2[t] = xd[k0 + 1u].x; d3[t] = xd[k0 + 2u].x; d4[t] = xd[k0 + 3u].x;
+        }
         [[unroll]] for (uint r = 0u; r < NR; r++) {
             uint base = (rr[r] * nb + b) * 53u;
             uint qa = w[base + 16u * n + p];
@@ -116,25 +142,29 @@ void main() {
             u2 |= ((u2 & 0x20202020u) << 1) | ((u2 & 0x20202020u) << 2);
             u3 |= ((u3 & 0x20202020u) << 1) | ((u3 & 0x20202020u) << 2);
             u4 |= ((u4 & 0x20202020u) << 1) | ((u4 & 0x20202020u) << 2);
-            sum[r] += d * (s1 * d1 * float(dotPacked4x8EXT(int(u1), x1)) + s2 * d2 * float(dotPacked4x8EXT(int(u2), x2))
-                         + s3 * d3 * float(dotPacked4x8EXT(int(u3), x3)) + s4 * d4 * float(dotPacked4x8EXT(int(u4), x4)));
+            [[unroll]] for (uint t = 0u; t < NT; t++) {
+                sum[r][t] += d * (s1 * d1[t] * float(dotPacked4x8EXT(int(u1), x1[t])) + s2 * d2[t] * float(dotPacked4x8EXT(int(u2), x2[t]))
+                                + s3 * d3[t] * float(dotPacked4x8EXT(int(u3), x3[t])) + s4 * d4[t] * float(dotPacked4x8EXT(int(u4), x4[t])));
+            }
         }
     }
 #endif
 
     // sum the 32 lanes: subgroup-free, through shared memory
-    [[unroll]] for (uint r = 0u; r < NR; r++) red[r][lane] = sum[r];
+    [[unroll]] for (uint r = 0u; r < NR; r++) [[unroll]] for (uint t = 0u; t < NT; t++) red[t * NR + r][lane] = sum[r][t];
     barrier();
     [[unroll]] for (uint off = 16u; off > 0u; off >>= 1) {
         if (lane < off) {
-            [[unroll]] for (uint r = 0u; r < NR; r++) red[r][lane] += red[r][lane + off];
+            [[unroll]] for (uint i = 0u; i < NR * NT; i++) red[i][lane] += red[i][lane + off];
         }
         barrier();
     }
-    if (lane < NR) {
-        uint row = row0 + lane;
-        if (row < pc.rows) {
-            uint o = pc.y_off + t * pc.ld + row;
+    // lane i writes row i % NR of token i / NR (NR * NT <= 32 lanes)
+    if (lane < NR * NT) {
+        uint r = lane % NR, t = lane / NR;
+        uint row = row0 + r;
+        if (row < pc.rows && t < nt) {
+            uint o = pc.y_off + (t0 + t) * pc.ld + row;
             if (pc.accumulate != 0u) y[o] += red[lane][0];
             else y[o] = red[lane][0];
         }

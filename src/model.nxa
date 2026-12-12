@@ -80,6 +80,8 @@ struct Model {
     hb: *float32;
     hb2: *float32;
     logits: *float32;
+    logits_all: *float32;    // eval_all: the logits of each of up to SPEC_MAX positions
+    all_n: int;              // eval_all: tokens whose logits are all wanted (0: the last only)
     pos: *int;
     batch: int = 256;
 
@@ -320,6 +322,7 @@ priv fn alloc_scratch(m: *Model, n: int) {
         st_free_f32(m.v); st_free_f32(m.att); st_free_f32(m.hb); st_free_f32(m.hb2); st_free_i32(m.pos);
     } else {
         m.logits = st_alloc_f32((long)m.vocab);
+        m.logits_all = st_alloc_f32((long)m.vocab * SPEC_MAX);
     }
     let N = (long)n;
     let qdim = (long)m.n_heads * m.head_dim;
@@ -403,8 +406,15 @@ priv fn forward(m: *Model, kv: *KvCache, toks: []int, from: int, n: int, want_lo
     let t2: float = st_now_ms();
     if (want_logits && !head_done) {
         let eps: float32 = (float32)m.eps;
-        st_rmsnorm(m.x + (long)(n - 1) * dim, m.out_norm, m.xb, dim, 1, eps);
-        st_matmul(m.output, m.t_out, (long)m.vocab, dim, m.xb, m.logits, 1);
+        if (m.all_n > 1 && m.all_n == n) {
+            for (t, n) {
+                st_rmsnorm(m.x + (long)t * dim, m.out_norm, m.xb, dim, 1, eps);
+                st_matmul(m.output, m.t_out, (long)m.vocab, dim, m.xb, m.logits_all + (long)t * m.vocab, 1);
+            }
+        } else {
+            st_rmsnorm(m.x + (long)(n - 1) * dim, m.out_norm, m.xb, dim, 1, eps);
+            st_matmul(m.output, m.t_out, (long)m.vocab, dim, m.xb, m.logits, 1);
+        }
     }
     let t3: float = st_now_ms();
     m.t_gpu += t1 - t0;
@@ -704,7 +714,7 @@ fn gpu_init(m: *Model, max_ctx: int, page_size: int, want: int, reserve_mb: int,
     m.g_v = g_buf(m, C * kvdim);
     m.g_hb = g_buf(m, C * ffn);
     m.g_hb2 = g_buf(m, C * ffn);
-    m.g_logits = g_buf(m, vocab);
+    m.g_logits = g_buf(m, vocab * SPEC_MAX);
     m.g_rope = g_buf(m, C * half_rot * 2);
     m.g_pages = pages;
     m.g_page = page_size;
@@ -1229,7 +1239,11 @@ priv fn gpu_layers(m: *Model, kv: *KvCache, n: int, pos0: int, want_logits: bool
         sv_matmul(g_mat(m, l, 6), dim, ffn, m.g_hb, 0, m.g_x, 0, n, 1);
     }
     if (m.g_head) {
-        if (want_logits) {
+        if (want_logits && m.all_n > 1 && m.all_n == n) {
+            sv_rmsnorm(m.g_x, 0, m.g_out_norm, 0, m.g_xb, 0, m.dim, n, eps);
+            sv_matmul(m.g_output, (long)m.vocab, dim, m.g_xb, 0, m.g_logits, 0, n, 0);
+            sv_fetch_f32(m.g_logits, 0, m.logits_all, (long)n * m.vocab);
+        } else if (want_logits) {
             sv_rmsnorm(m.g_x, (N - 1) * dim, m.g_out_norm, 0, m.g_xb, 0, m.dim, 1, eps);
             sv_matmul(m.g_output, (long)m.vocab, dim, m.g_xb, 0, m.g_logits, 0, 1, 0);
             sv_fetch_f32(m.g_logits, 0, m.logits, (long)m.vocab);
@@ -1261,6 +1275,23 @@ priv fn math_sqrt(x: float): float {
     for (i, 40) { r = 0.5 * (r + x / r); }
     return r;
 }
+
+// Positions whose logits eval_all can return at once (drafted tokens checked
+// in one pass).
+let const SPEC_MAX: int = 8;
+
+// Feeds up to SPEC_MAX tokens and leaves the logits after each of them in
+// m.logits_all (row i: after toks[i]), for checking drafted tokens in one pass.
+fn eval_all(m: *Model, kv: *KvCache, toks: []int): bool {
+    if (len(toks) > SPEC_MAX || len(toks) == 0) { return false; }
+    m.all_n = len(toks);
+    let ok = eval(m, kv, toks, false);
+    m.all_n = 0;
+    return ok;
+}
+
+// Row i of m.logits_all.
+fn logits_row(m: *Model, i: int): *float32 { return m.logits_all + (long)i * m.vocab; }
 
 // Feeds tokens into the cache (in batches) and leaves the logits of the last
 // one in m.logits. With `progress`, long prompts report how far along they are.

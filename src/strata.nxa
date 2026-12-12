@@ -754,6 +754,23 @@ fn cmd_bench(o: *Opts): Result[void] {
         if (r > 0) { label = "result "; }
         io.println(f"{label}  prompt {len(toks)} tok: {pps:.1} tok/s   generation {n_gen} tok: {gps:.2} tok/s");
     }
+    // STRATA_BENCH_BATCH=1: what a small batch costs after the prompt (for
+    // checking drafted tokens: worth it while k tokens cost little more than 1)
+    if (st_env_int("STRATA_BENCH_BATCH", 0) == 1) {
+        for (k in [1, 2, 4, 8, 16]) {
+            let reps = 12;
+            let tb: float = st_now_ms();
+            for (r, reps) {
+                let base_n = e.kv.n;
+                let bt: []int;
+                for (i, k) { bt.push(toks[i % len(toks)]); }
+                model.eval(&e.m, &e.kv, bt, false);
+                kvcache.truncate(&e.kv, base_n);
+            }
+            let per: float = (st_now_ms() - tb) / (float)reps;
+            io.println(f"batch {k}: {per:.1} ms");
+        }
+    }
     let u = kvcache.usage(&e.kv);
     io.println(f"chat memory after {e.kv.n} tokens: hot {mib(u.hot_bytes)}, cold {mib(u.cold_bytes)} (a cache preallocated at f16 for --ctx {e.kv.cfg.max_ctx}: {mib(kvcache.flat_f16_bytes(&e.kv))})");
     return ok();

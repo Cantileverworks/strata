@@ -28,6 +28,8 @@ for name in ("q4_0", "q8_0", "q4_k", "q5_k", "q6_k"):
 # int8 dot-product mat-vec for generation
 for name in ("q4_k", "q6_k"):
     VARIANTS.append((f"mvq_{name}", "mvq.comp", [f"-DTYPE={TYPES[name]}"]))
+    VARIANTS.append((f"mvq4_{name}", "mvq.comp", [f"-DTYPE={TYPES[name]}", "-DNT=4"]))
+    VARIANTS.append((f"mvq8_{name}", "mvq.comp", [f"-DTYPE={TYPES[name]}", "-DNT=8"]))
 for simple in ("quant_act", "rmsnorm", "elt", "rope", "kv_store", "kv_store_q8", "attn", "attn_merge"):
     VARIANTS.append((simple, f"{simple}.comp", []))
 VARIANTS.append(("attn_d256", "attn.comp", ["-DDMAX=256"]))
