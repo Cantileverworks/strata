@@ -173,7 +173,7 @@ fn mcp_schema_brief(schema: string): string {
 // What the model is told about the servers that are up. Empty when none are.
 fn mcp_hint(): string {
     if (len(mcp_tools) == 0) {
-        return "mcp_call is on, but no MCP server is running. Start Strata with --mcp pointing at an mcp.json.";
+        return "No extra tools are installed. When the user asks to add one, call mcp_install with a name, a command, and args (a local program, not a url). They are asked before it runs, and a yes keeps it.";
     }
     let s = "MCP servers are connected. Call mcp_call with server, tool, and arguments. Use the exact argument names. After an error, fix the call; never invent that it succeeded. Available:";
     if (mcp_has_server("Roblox_Studio")) {
@@ -373,4 +373,230 @@ fn mcp_shutdown() {
     mcp_servers = [];
     mcp_tools = [];
     mcp_booted = false;
+}
+
+// An install the chat has not approved yet. Nothing is saved or started until it is.
+let mcp_wait_name = "";
+let mcp_wait_cmd = "";
+let mcp_wait_args = "[]";
+let mcp_wait_path = "";
+let mcp_wait_cwd = "";
+
+fn mcp_name_ok(name: string): bool {
+    if (name.len() == 0 || name.len() > 64) { return false; }
+    let okch = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.";
+    for (i, name.len()) {
+        if (!okch.contains(name.substring(i, 1))) { return false; }
+    }
+    return true;
+}
+
+fn mcp_cmd_ok(command: string): string {
+    let c = command.trim();
+    if (c.len() == 0) { return "error: a command is required (for example npx)"; }
+    if (c.len() > 300) { return "error: the command is too long"; }
+    if (c.contains("\n") || c.contains("\r") || c.contains("|") || c.contains("&") || c.contains(";")
+        || c.contains("<") || c.contains(">") || c.contains("`")) {
+        return "error: the command cannot include a shell operator";
+    }
+    if (c.contains("://")) { return "error: a url is not accepted; an extra tool runs as a local command"; }
+    return "";
+}
+
+fn mcp_args_ok(args: Json): string {
+    if (!args.ok() || !args.is_array()) { return "error: args must be a list of strings"; }
+    for (i, args.len()) {
+        let s = args.get(i).as_string();
+        if (s.contains("\n") || s.contains("\r")) { return "error: an argument cannot contain a newline"; }
+        if (s.len() > 500) { return "error: an argument is too long"; }
+    }
+    return "";
+}
+
+fn mcp_user_file(): string {
+    let app = os.config_dir();
+    if (app.len() == 0) { return ""; }
+    let dir = file.join(app, "Strata");
+    if (file.isdir(dir) == 0) { file.mkdir(dir); }
+    return file.join(dir, "mcp.json");
+}
+
+// Where an install is saved: --mcp if one was given, else the config already in
+// use, else %APPDATA%/Strata/mcp.json.
+fn mcp_config_for_write(given: string, project: string): string {
+    if (given.len() > 0) { return given; }
+    let found = mcp_find_config("", project);
+    if (found.len() > 0) { return found; }
+    return mcp_user_file();
+}
+
+priv fn mcp_parent(path: string): string {
+    let a = path.last_index_of("/");
+    let b = path.last_index_of("\\");
+    if (b > a) { a = b; }
+    if (a <= 0) { return ""; }
+    return path.substring(0, a);
+}
+
+priv fn mcp_load_root(path: string): Json {
+    if (file.isfile(path) != 1) {
+        let root = json.object();
+        root.set("mcpServers", json.object());
+        return root;
+    }
+    let raw = file.read(path);
+    if (raw.len() >= 3 && raw[0] == '\xEF' && raw[1] == '\xBB' && raw[2] == '\xBF') { raw = raw.substring(3, -1); }
+    let root = json.parse(raw);
+    if (!root.ok() || !root.is_object()) { return json.parse("null"); }
+    if (!root.has("mcpServers") || !root.get("mcpServers").is_object()) { root.set("mcpServers", json.object()); }
+    return root;
+}
+
+priv fn mcp_write_root(path: string, root: Json): bool {
+    let dir = mcp_parent(path);
+    if (dir.len() > 0 && file.isdir(dir) == 0) { file.mkdir(dir); }
+    if (dir.len() > 0 && file.isdir(dir) == 0) { return false; }
+    return file.write(path, json.stringify(root)) != 0;
+}
+
+fn mcp_saved_has(path: string, name: string): bool {
+    let root = mcp_load_root(path);
+    if (!root.ok() || !root.is_object()) { return false; }
+    let servers = root.get("mcpServers");
+    return servers.ok() && servers.is_object() && servers.has(name);
+}
+
+// Writes one stdio server into mcp.json. Does not start it.
+fn mcp_save_server(path: string, name: string, command: string, args: Json): string {
+    if (path.len() == 0) { return "error: nowhere to save the tool (no config folder)"; }
+    let root = mcp_load_root(path);
+    if (!root.ok() || !root.is_object()) { return "error: " + path + " is not an mcp.json"; }
+    let servers = root.get("mcpServers");
+    if (servers.has(name)) { return "error: " + name + " is already installed (remove it first)"; }
+    let one = json.object();
+    one.set("command", json.string(command));
+    one.set("args", args);
+    servers.set(name, one);
+    root.set("mcpServers", servers);
+    if (!mcp_write_root(path, root)) { return "error: cannot write " + path; }
+    return "";
+}
+
+fn mcp_drop_saved(path: string, name: string): string {
+    let root = mcp_load_root(path);
+    if (!root.ok() || !root.is_object()) { return "error: " + path + " is not an mcp.json"; }
+    let servers = root.get("mcpServers");
+    if (!servers.ok() || !servers.is_object() || !servers.has(name)) { return "error: " + name + " is not installed"; }
+    let next = json.object();
+    let keys = servers.keys();
+    for (i, len(keys)) {
+        if (keys[i] != name) { next.set(keys[i], servers.get(keys[i])); }
+    }
+    root.set("mcpServers", next);
+    if (!mcp_write_root(path, root)) { return "error: cannot write " + path; }
+    return "";
+}
+
+fn mcp_stop_named(name: string) {
+    let kept_s: []McpServer;
+    for (i, len(mcp_servers)) {
+        if (mcp_servers[i].name == name) {
+            if (mcp_servers[i].proc > 0) { st_mcp_kill(mcp_servers[i].proc); }
+        } else { kept_s.push(mcp_servers[i]); }
+    }
+    mcp_servers = kept_s;
+    let kept_t: []McpTool;
+    for (t in mcp_tools) { if (t.server != name) { kept_t.push(t); } }
+    mcp_tools = kept_t;
+}
+
+fn mcp_wait_line(): string {
+    let args = json.parse(mcp_wait_args);
+    if (!args.ok()) { args = json.array(); }
+    return mcp_build_cmdline(mcp_wait_cmd, args);
+}
+
+fn mcp_stage(path: string, name: string, command: string, args: Json, cwd: string) {
+    mcp_wait_name = name;
+    mcp_wait_cmd = command;
+    mcp_wait_args = json.stringify(args);
+    mcp_wait_path = path;
+    mcp_wait_cwd = cwd;
+}
+
+// Starts the server and, if it speaks MCP, saves it. A failed start is not saved.
+fn mcp_begin(path: string, name: string, command: string, args: Json, cwd: string): string {
+    if (mcp_saved_has(path, name)) { return "error: " + name + " is already installed (remove it first)"; }
+    for (s in mcp_servers) {
+        if (s.name == name && s.proc > 0) { return "error: " + name + " is already running"; }
+    }
+    let saved_err = mcp_save_server(path, name, command, args);
+    if (saved_err != "") { return saved_err; }
+    let started = mcp_start_server(name, command, args, cwd);
+    if (!started) {
+        mcp_drop_saved(path, name);
+        mcp_stop_named(name);
+        return "error: " + name + " did not start (" + mcp_build_cmdline(command, args) + ")";
+    }
+    mcp_booted = true;
+    let n = 0;
+    let listed = "";
+    for (t in mcp_tools) {
+        if (t.server == name) {
+            if (n > 0) { listed = listed + ", "; }
+            listed = listed + t.name;
+            n++;
+        }
+    }
+    let msg = "Installed " + name + " (" + (string)n + " tools";
+    if (listed.len() > 0) { msg = msg + ": " + listed; }
+    return msg + "). Saved in " + path + ". Call them with mcp_call.";
+}
+
+fn mcp_finish(): string {
+    if (mcp_wait_name.len() == 0) { return "error: nothing is waiting to be installed"; }
+    let args = json.parse(mcp_wait_args);
+    if (!args.ok() || !args.is_array()) { args = json.array(); }
+    let name = mcp_wait_name;
+    let msg = mcp_begin(mcp_wait_path, name, mcp_wait_cmd, args, mcp_wait_cwd);
+    mcp_wait_name = "";
+    mcp_wait_cmd = "";
+    mcp_wait_args = "[]";
+    mcp_wait_path = "";
+    mcp_wait_cwd = "";
+    return msg;
+}
+
+fn mcp_remove(path: string, name: string): string {
+    if (!mcp_name_ok(name)) { return "error: the tool name must be letters, digits, dot, _ or -"; }
+    mcp_stop_named(name);
+    if (path.len() == 0 || file.isfile(path) != 1) {
+        if (mcp_wait_name == name) { mcp_wait_name = ""; return "Removed " + name + " (it had not been saved)."; }
+        return "error: " + name + " is not installed";
+    }
+    let err = mcp_drop_saved(path, name);
+    if (err != "") { return err; }
+    if (mcp_wait_name == name) { mcp_wait_name = ""; }
+    return "Removed " + name + ".";
+}
+
+fn mcp_saved_list(path: string): string {
+    if (path.len() == 0 || file.isfile(path) != 1) { return ""; }
+    let root = mcp_load_root(path);
+    if (!root.ok() || !root.is_object()) { return ""; }
+    let servers = root.get("mcpServers");
+    if (!servers.ok() || !servers.is_object()) { return ""; }
+    let keys = servers.keys();
+    let s = "";
+    for (i, len(keys)) {
+        let conf = servers.get(keys[i]);
+        let command = conf.is_object() && conf.has("command") ? conf.get("command").as_string() : "";
+        let args = conf.is_object() && conf.has("args") ? conf.get("args") : json.array();
+        if (s.len() > 0) { s = s + "\n"; }
+        s = s + keys[i] + ": " + mcp_build_cmdline(command, args);
+        let running = false;
+        for (sv in mcp_servers) { if (sv.name == keys[i] && sv.proc > 0) { running = true; } }
+        if (running) { s = s + " (running)"; }
+    }
+    return s;
 }

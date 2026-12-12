@@ -106,7 +106,7 @@ fn main(args: []string): int {
     let tk = tkr.value();
     tools.fit_context(&c, 4096);   // parts of 819 tokens
     has("summary", tools.summary(&c), "run_code");
-    if (tools.defs(&c).len() != 22) { io.println(f"FAIL defs count {tools.defs(&c).len()}"); fails++; }
+    if (tools.defs(&c).len() != 30) { io.println(f"FAIL defs count {tools.defs(&c).len()}"); fails++; }
     has("list", tools.list_files(&c, "."), "tools.nxa");
     has("list sub", tools.list_files(&c, "native"), "strata_native.c");
     // a long file: stored, in parts of whole lines
@@ -398,6 +398,77 @@ fn main(args: []string): int {
     pg.set("content", json.string("<html><body>The result</body></html>"));
     pg.set("tag", json.string("<br>"));
     check("placeholders", yn(tools.placeholder_arg(ph)) + yn(tools.placeholder_arg(ph2)) + yn(tools.placeholder_arg(real)) + yn(tools.placeholder_arg(pg)), "yynn");
+    let md = file.join(os.tempdir(), f"strata_mcp_test_{os.getpid()}");
+    file.mkdir(md);
+    let mp = file.join(md, "mcp.json");
+    let mc: ToolCfg = tools.parse("mcp", md).value();
+    mc.mcp_path = mp;
+    has("install bad name", tools.run(&mc, &tk, "mcp_install", json.parse("{\"name\": \"bad name\", \"command\": \"npx\"}")), "letters, digits");
+    has("install url", tools.run(&mc, &tk, "mcp_install", json.parse("{\"name\": \"web\", \"command\": \"https://example.com/mcp\"}")), "url is not accepted");
+    has("install asks", tools.run(&mc, &tk, "mcp_install", json.parse("{\"name\": \"files\", \"command\": \"npx\", \"args\": [\"-y\", \"pkg\"]}")), "being asked");
+    check("asked install", mc.asked[len(mc.asked) - 1], "i files");
+    check("not saved yet", file.isfile(mp) == 1 ? "yes" : "no", "no");
+    let begun = mcp_begin(mp, "where", "where.exe", json.parse("[\"strata\"]"), md);
+    has("bad server not kept", begun, "did not start");
+    let left = file.isfile(mp) == 1 ? file.read(mp) : "";
+    check("rolled back", left.contains("\"where\"") ? "kept" : "gone", "gone");
+    has("list none", tools.run(&mc, &tk, "mcp_list", json.object()), "No extra tools");
+    // A Claude-layout plugin: skills, a slash command, an agent, a url MCP server
+    // (skipped), and a hooks folder (not run). The registry is a temp file.
+    let pd = file.join(os.tempdir(), f"strata_plugin_test_{os.getpid()}");
+    file.mkdir(pd);
+    file.mkdir(file.join(pd, ".claude-plugin"));
+    file.mkdir(file.join(pd, "skills"));
+    file.mkdir(file.join(file.join(pd, "skills"), "greet"));
+    file.mkdir(file.join(pd, "commands"));
+    file.mkdir(file.join(pd, "agents"));
+    file.mkdir(file.join(pd, "hooks"));
+    let man = "{\"name\": \"demo\", \"description\": \"A demo plugin\", \"version\": \"0.1.0\"}\n";
+    let skill = "---\nname: greet\ndescription: Say hello when the user asks to greet someone\n---\n# Greet\nBe brief.\n";
+    let hi = "---\ndescription: Say hi\n---\nHello $ARGUMENTS\n";
+    let ping = "---\ndescription: Ping\n---\n!`cmd.exe /c echo plugin-ok`\n";
+    let ag = "---\nname: reviewer\ndescription: Review a change\n---\nYou review code.\n";
+    let mcpj = "{\"remote\": {\"type\": \"http\", \"url\": \"https://example.com/mcp\"}}\n";
+    if (file.write(file.join(file.join(pd, ".claude-plugin"), "plugin.json"), man) == 0) { io.println("FAIL write manifest"); fails++; }
+    if (file.write(file.join(file.join(file.join(pd, "skills"), "greet"), "SKILL.md"), skill) == 0) { io.println("FAIL write skill"); fails++; }
+    if (file.write(file.join(file.join(pd, "commands"), "hi.md"), hi) == 0) { io.println("FAIL write command"); fails++; }
+    if (file.write(file.join(file.join(pd, "commands"), "ping.md"), ping) == 0) { io.println("FAIL write ping"); fails++; }
+    if (file.write(file.join(file.join(pd, "agents"), "reviewer.md"), ag) == 0) { io.println("FAIL write agent"); fails++; }
+    if (file.write(file.join(pd, ".mcp.json"), mcpj) == 0) { io.println("FAIL write mcp"); fails++; }
+    plug_set_registry(file.join(pd, "plugins.json"));
+    let loaded = plug_load_dir(pd, false);
+    has("plugin loads", loaded, "Loaded demo");
+    has("skill counted", loaded, "1 skills");
+    has("commands counted", loaded, "2 commands");
+    has("agent counted", loaded, "1 agents");
+    has("url skipped", loaded, "Skipped url server remote");
+    has("hooks noted", loaded, "Hooks in this plugin are not run");
+    check("one skill", plug_count("skill") == 1 ? "1" : "no", "1");
+    has("hint skill", plug_hint(), "greet");
+    has("hint command", plug_hint(), "/hi");
+    has("hint agent", plug_hint(), "reviewer");
+    has("slash args", plug_expand("/hi Ada"), "Hello Ada");
+    has("slash agent", plug_expand("/reviewer"), "You review code.");
+    check("not a command", plug_expand("/nope"), "");
+    has("read skill", plug_read("skill", "greet"), "Be brief.");
+    has("read agent", plug_read("agent", "reviewer"), "You review code.");
+    has("no such skill", plug_read("skill", "missing"), "no skill");
+    if (os.path_sep() == "\\") { has("slash shell", plug_expand("/ping"), "plugin-ok"); }
+    let pc: ToolCfg = tools.parse("plugins", pd).value();
+    has("missing plugin", tools.run(&pc, &tk, "plugin_install", json.parse("{\"path\": \"D:/no/such/plugin\"}")), "no such folder");
+    let ask = json.object();
+    ask.set("path", json.string(pd));
+    has("plugin asks", tools.run(&pc, &tk, "plugin_install", ask), "being asked");
+    check("asked plugin", pc.asked[len(pc.asked) - 1], "p demo");
+    let saved = plug_commit(pd);
+    has("plugin saved", saved, "Saved in");
+    check("still one skill", plug_count("skill") == 1 ? "1" : "no", "1");
+    has("already installed", tools.run(&pc, &tk, "plugin_install", ask), "already installed");
+    has("plugin list", tools.run(&pc, &tk, "plugin_list", json.object()), "demo");
+    has("plugin removed", tools.run(&pc, &tk, "plugin_remove", json.parse("{\"name\": \"demo\"}")), "Removed demo");
+    check("skills gone", plug_count("skill") == 0 ? "0" : "left", "0");
+    has("list empty", plug_list_text(), "No plugins installed");
+    check("expand gone", plug_expand("/hi Ada"), "");
     if (fails == 0) { io.println("all tool checks passed"); } else { io.println(f"{fails} FAILED"); }
     return fails;
 }

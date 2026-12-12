@@ -12,7 +12,9 @@
 //   write  write_file, edit_file, make_folder, delete_file, rename_file   inside the shared folders; backups kept
 //   code   run_code(language, code), terminal(command) Python or the shell (30 s); a terminal command (2 min, folder remembered)
 //   ssh    ssh(target, command, port, key)             OpenSSH, key or agent, no password prompt
-//   mcp    mcp_call(server, tool, arguments)           stdio MCP servers from mcp.json
+//   mcp      mcp_call, mcp_install, mcp_list, mcp_remove  stdio MCP servers; install saves one for later chats
+//   plugins  plugin_install, plugin_list, plugin_remove, read_skill, read_agent
+//            a Claude-style plugin folder: skills, slash commands, agents, and a local MCP server
 //
 // The terminal chat and the browser chat use them; API requests opt in with
 // "strata_tools". Which ones exist is set when Strata starts (--tools).
@@ -27,6 +29,7 @@
 #include "native/strata_native.h"
 #include "tokenizer.nxa"
 #include "mcp.nxa"
+#include "plugins.nxa"
 
 let const RUN_TIMEOUT_MS: int = 30000;
 let const RUN_MAX_OUT: int = 16000;
@@ -45,6 +48,7 @@ struct ToolCfg {
     code: bool;
     ssh: bool;
     mcp: bool;
+    plugins: bool;
     shell_cwd: string;   // folder the terminal tool is in (empty: the shared folder)
     mcp_path: string;    // --mcp file; empty looks in the usual places
     roots: []string;     // folders the file tools may read (canonical paths)
@@ -70,8 +74,8 @@ fn fit_context(c: *ToolCfg, ctx_tokens: int) {
 fn parse(list: string, dirs: string): Result[ToolCfg] {
     let c = ToolCfg {};
     let l = list.lower().trim();
-    if (l == "" || l == "default") { l = "calc,time,text,files"; }
-    if (l == "all") { l = "calc,time,text,files,write,web,code,ssh,mcp"; }
+    if (l == "" || l == "default") { l = "calc,time,text,files,mcp,plugins"; }
+    if (l == "all") { l = "calc,time,text,files,write,web,code,ssh,mcp,plugins"; }
     if (l != "none") {
         for (p in l.split(",")) {
             let n = p.trim();
@@ -84,9 +88,12 @@ fn parse(list: string, dirs: string): Result[ToolCfg] {
             else if (n == "code" || n == "run" || n == "python" || n == "shell" || n == "terminal") { c.code = true; }
             else if (n == "ssh") { c.ssh = true; }
             else if (n == "mcp") { c.mcp = true; }
-            else if (n != "") { return err("unknown tool '" + n + "' (calc, time, text, files, write, web, code, ssh, mcp; or default, all, none)"); }
+            else if (n == "plugins" || n == "plugin") { c.plugins = true; }
+            else if (n != "") { return err("unknown tool '" + n + "' (calc, time, text, files, write, web, code, ssh, mcp, plugins; or default, all, none)"); }
         }
     }
+    // A plugin can bring its own MCP server, so the model has to be able to call it.
+    if (c.plugins) { c.mcp = true; }
     if (c.files || c.write || c.code) {
         let ds = dirs;
         if (ds.trim() == "") { ds = os.cwd(); }
@@ -111,7 +118,8 @@ fn names(c: *ToolCfg): []string {
     if (c.files || c.web) { n.push("read_part"); n.push("search_page"); }
     if (c.code) { n.push("run_code"); n.push("terminal"); }
     if (c.ssh) { n.push("ssh"); }
-    if (c.mcp) { n.push("mcp_call"); }
+    if (c.mcp) { n.push("mcp_call"); n.push("mcp_install"); n.push("mcp_list"); n.push("mcp_remove"); }
+    if (c.plugins) { n.push("plugin_list"); n.push("plugin_install"); n.push("plugin_remove"); n.push("read_skill"); n.push("read_agent"); }
     return n;
 }
 
@@ -212,6 +220,24 @@ fn defs(c: *ToolCfg): Json {
     if (c.mcp) {
         a.push(def("mcp_call", "Call a tool on a connected MCP server (stdio, from mcp.json). server and tool are the names from the tool list, such as server Roblox_Studio and tool multi_edit. arguments is that tool's JSON object.",
             "{\"type\": \"object\", \"properties\": {\"server\": {\"type\": \"string\"}, \"tool\": {\"type\": \"string\"}, \"arguments\": {\"type\": \"object\"}}, \"required\": [\"server\", \"tool\"]}"));
+        a.push(def("mcp_install", "Install an extra tool: a local MCP server, the same kind Claude adds. Use it only when the user asked to install or add a tool. name is a short id such as filesystem. command is the program (npx, uvx, node, python). args is the list of arguments, such as [\"-y\", \"@modelcontextprotocol/server-filesystem\", \"D:/Projects\"]. A url is not accepted. The user is asked before it runs, and a yes keeps it for later chats.",
+            "{\"type\": \"object\", \"properties\": {\"name\": {\"type\": \"string\"}, \"command\": {\"type\": \"string\"}, \"args\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"name\", \"command\"]}"));
+        a.push(def("mcp_list", "List the extra tools that are installed, and which are running.",
+            "{\"type\": \"object\", \"properties\": {}}"));
+        a.push(def("mcp_remove", "Remove an extra tool the user asked to remove. It stops and is forgotten.",
+            "{\"type\": \"object\", \"properties\": {\"name\": {\"type\": \"string\"}}, \"required\": [\"name\"]}"));
+    }
+    if (c.plugins) {
+        a.push(def("plugin_install", "Add a plugin from a folder on this computer. Use it only when the user asked to install or add a plugin. The folder must contain .claude-plugin/plugin.json, the same layout Claude uses: skills, slash commands, agents, and an optional .mcp.json of local MCP servers. path is that folder. The user is asked before it is added, and a yes keeps it for later chats. A url MCP server inside it is skipped.",
+            "{\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"the plugin folder\"}}, \"required\": [\"path\"]}"));
+        a.push(def("plugin_list", "List the plugins that are installed.",
+            "{\"type\": \"object\", \"properties\": {}}"));
+        a.push(def("plugin_remove", "Remove a plugin the user asked to remove. The folder is left on disk; it is only forgotten here.",
+            "{\"type\": \"object\", \"properties\": {\"name\": {\"type\": \"string\"}}, \"required\": [\"name\"]}"));
+        a.push(def("read_skill", "Read an installed skill and follow it. Call it when the user's request matches that skill's description from the plugin list.",
+            "{\"type\": \"object\", \"properties\": {\"name\": {\"type\": \"string\"}}, \"required\": [\"name\"]}"));
+        a.push(def("read_agent", "Read an installed agent and answer in that role when the user's request matches its description.",
+            "{\"type\": \"object\", \"properties\": {\"name\": {\"type\": \"string\"}}, \"required\": [\"name\"]}"));
     }
     return a;
 }
@@ -235,6 +261,9 @@ fn hint(names: []string): string {
     if (names.contains("terminal")) { uses.push("a command on this computer"); }
     if (names.contains("ssh")) { uses.push("a command on a remote computer"); }
     if (names.contains("mcp_call")) { uses.push("an MCP tool"); }
+    if (names.contains("mcp_install")) { uses.push("installing an extra tool the user asked for"); }
+    if (names.contains("plugin_install")) { uses.push("a plugin the user asked to add"); }
+    if (names.contains("read_skill")) { uses.push("a skill that applies"); }
     if (len(uses) > 0) {
         s += " (";
         for (i, len(uses)) { if (i > 0) { s += ", "; } s += uses[i]; }
@@ -246,6 +275,7 @@ fn hint(names: []string): string {
     if (names.contains("delete_file")) { s += " To delete or rename a file, call delete_file or rename_file; do not do it with a script."; }
     if (names.contains("ssh")) { s += " ssh is only for a remote machine the user asked about; commands on this computer use terminal."; }
     if (names.contains("mcp_call")) { s += " " + mcp_hint(); }
+    if (names.contains("plugin_install")) { s += " " + plug_hint(); }
     if (names.contains("read_part")) { s += " Long pages and files are stored in parts: use search_page and read_part for the rest."; }
     s += " A request with several steps (do this, then that) is done one call at a time: after each result, make the call for the next step, until every step is done.";
     s += " After a result, tell the user what it shows. To say what tools you have, just list them. Make calls; never show how one would look.";
@@ -299,7 +329,7 @@ fn folder_note(c: *ToolCfg): string {
 // answer briefly (a write, a sum, a date), a stored part's worth for those that
 // bring text back (files, pages, searches, code output).
 fn room_needed(c: *ToolCfg, name: string): int {
-    let big = ["read_file", "list_files", "fetch_url", "web_search", "wikipedia", "read_part", "search_page", "run_code", "terminal", "ssh", "mcp_call", "weather"];
+    let big = ["read_file", "list_files", "fetch_url", "web_search", "wikipedia", "read_part", "search_page", "run_code", "terminal", "ssh", "mcp_call", "mcp_list", "weather", "read_skill", "read_agent", "plugin_list"];
     if (big.contains(name)) { return c.part_tokens + 256; }
     return 256;
 }
@@ -405,6 +435,110 @@ let const NO_ROOM: string = "Not run: the conversation is nearly as long as the 
 // A call's identity, to notice the same call made twice.
 fn call_key(name: string, args: Json): string { return name + " " + json.stringify(args); }
 
+fn mcp_project(c: *ToolCfg): string {
+    if (len(c.roots) > 0) { return c.roots[0]; }
+    if (c.cwd.len() > 0) { return c.cwd; }
+    return os.cwd();
+}
+
+fn mcp_store(c: *ToolCfg): string {
+    return mcp_config_for_write(c.mcp_path, mcp_project(c));
+}
+
+// args from a tool call: a JSON array, or a string of arguments separated by spaces.
+fn mcp_tool_args(args: Json): Json {
+    let a = args.get("args");
+    if (a.is_array()) { return a; }
+    if (a.is_string()) {
+        let p = json.parse(a.as_string());
+        if (p.ok() && p.is_array()) { return p; }
+        let arr = json.array();
+        for (part in a.as_string().split(" ")) {
+            if (part.trim() != "") { arr.push(json.string(part.trim())); }
+        }
+        return arr;
+    }
+    return json.array();
+}
+
+fn install_mcp(c: *ToolCfg, name0: string, command0: string, args: Json): string {
+    let name = name0.trim();
+    if (!mcp_name_ok(name)) { return "error: the tool name must be letters, digits, dot, _ or -"; }
+    let bad = mcp_cmd_ok(command0);
+    if (bad != "") { return bad; }
+    let command = command0.trim();
+    let arr = mcp_tool_args(args);
+    let bad_args = mcp_args_ok(arr);
+    if (bad_args != "") { return bad_args; }
+    let path = mcp_store(c);
+    let cwd = mcp_project(c);
+    let line = mcp_build_cmdline(command, arr);
+    if (mcp_saved_has(path, name)) { return "error: " + name + " is already installed (remove it first)"; }
+    if (c.confirm) {
+        if (!ask_user(c, "Install " + name, line, "Install " + name + "?")) { return "the user chose not to install " + name; }
+        return mcp_begin(path, name, command, arr, cwd);
+    }
+    mcp_stage(path, name, command, arr, cwd);
+    let key = "i " + name;
+    if (!c.asked.contains(key)) { c.asked.push(key); }
+    return name + " is not installed yet. The user is being asked whether to install it (it runs: " + line + "). Tell them in one short sentence, and that you will use it once they allow it.";
+}
+
+fn install_plugin(c: *ToolCfg, path0: string): string {
+    let path = path0.trim();
+    if (path == "") { return "error: path is the plugin folder"; }
+    let real: string = st_realpath(path);
+    if (real == "" || file.isdir(real) == 0) { return "error: no such folder"; }
+    let name = plug_manifest_name(real);
+    if (name.starts_with("error:")) { return name; }
+    if (plug_registered(name)) { return "error: " + name + " is already installed (remove it first)"; }
+    if (c.confirm) {
+        if (!ask_user(c, "Add " + name, real, "Add " + name + "?")) { return "the user chose not to add " + name; }
+        return plug_commit(real);
+    }
+    plug_stage(name, real);
+    let key = "p " + name;
+    if (!c.asked.contains(key)) { c.asked.push(key); }
+    return name + " is not added yet. The user is being asked whether to add it (" + real + "). Tell them in one short sentence, and that its skills and commands will be available once they allow it.";
+}
+
+fn list_plugins(c: *ToolCfg): string {
+    if (!c.plugins) { return plug_list_text(); }
+    return plug_list_text();
+}
+
+fn remove_plugin(c: *ToolCfg, name0: string): string {
+    let name = name0.trim();
+    if (!mcp_name_ok(name)) { return "error: the plugin name must be letters, digits, dot, _ or -"; }
+    if (c.confirm) {
+        if (!ask_user(c, "Remove " + name, name, "Remove " + name + "?")) { return "the user chose not to remove " + name; }
+    }
+    return plug_remove(name);
+}
+
+fn list_mcp(c: *ToolCfg): string {
+    let path = mcp_store(c);
+    let saved = mcp_saved_list(path);
+    if (saved.len() == 0 && len(mcp_tools) == 0) { return "No extra tools are installed."; }
+    let s = saved;
+    if (len(mcp_tools) > 0) {
+        if (s.len() > 0) { s = s + "\n"; }
+        s = s + "Callable now:";
+        for (t in mcp_tools) { s = s + " " + t.server + "/" + t.name + "."; }
+    }
+    return s;
+}
+
+fn remove_mcp(c: *ToolCfg, name0: string): string {
+    let name = name0.trim();
+    if (!mcp_name_ok(name)) { return "error: the tool name must be letters, digits, dot, _ or -"; }
+    let path = mcp_store(c);
+    if (c.confirm) {
+        if (!ask_user(c, "Remove " + name, name, "Remove " + name + "?")) { return "the user chose not to remove " + name; }
+    }
+    return mcp_remove(path, name);
+}
+
 // Runs one call. The result is text for the model; failures start with "error:".
 fn run(c: *ToolCfg, tk: *Tokenizer, name: string, args: Json): string {
     if (!has(c, name)) { return "error: there is no tool called " + name; }
@@ -458,6 +592,18 @@ fn run(c: *ToolCfg, tk: *Tokenizer, name: string, args: Json): string {
         if (!a.is_object()) { a = json.object(); }
         return mcp_call(arg(args, "server"), arg(args, "tool"), a);
     }
+    if (name == "mcp_install") { return install_mcp(c, arg(args, "name"), arg(args, "command"), args); }
+    if (name == "mcp_list") { return list_mcp(c); }
+    if (name == "mcp_remove") { return remove_mcp(c, arg(args, "name")); }
+    if (name == "plugin_install") {
+        let path = arg(args, "path");
+        if (path == "") { path = arg(args, "folder"); }
+        return install_plugin(c, path);
+    }
+    if (name == "plugin_list") { return list_plugins(c); }
+    if (name == "plugin_remove") { return remove_plugin(c, arg(args, "name")); }
+    if (name == "read_skill") { return plug_read("skill", arg(args, "name")); }
+    if (name == "read_agent") { return plug_read("agent", arg(args, "name")); }
     return "error: there is no tool called " + name;
 }
 

@@ -111,9 +111,22 @@ header { display: flex; align-items: center; gap: 10px; padding: 10px 16px; bord
 .code pre { margin: 0; padding: 12px; overflow-x: auto; }
 .code pre code { background: none; padding: 0; white-space: pre; }
 
-details.think { margin: 0 0 12px; border-left: 3px solid var(--line); padding: 2px 0 2px 12px; color: var(--fg2); }
-details.think summary { cursor: pointer; font-size: 13px; color: var(--fg3); user-select: none; }
-details.think .md { margin-top: 8px; font-size: 14px; }
+.thinking { display: inline-flex; align-items: center; gap: 8px; margin: 2px 0 10px; color: var(--fg2); font-size: 14px; }
+.thinking .bulb { width: 11px; height: 11px; border-radius: 50%; background: #fff; flex: none; animation: bulb 1.3s ease-in-out infinite; }
+@keyframes bulb {
+  0%, 62%, 100% { opacity: .22; box-shadow: 0 0 0 0 rgba(255,255,255,0); }
+  74%, 86% { opacity: 1; box-shadow: 0 0 14px 5px rgba(255,255,255,.98); }
+}
+@keyframes bulb-light {
+  0%, 62%, 100% { opacity: 1; box-shadow: 0 0 0 1px rgba(0,0,0,.3), 0 0 0 0 rgba(255,255,255,0); }
+  74%, 86% { opacity: 1; box-shadow: 0 0 0 1px rgba(0,0,0,.1), 0 0 14px 5px #fff, 0 0 5px 1px rgba(170,180,255,.95); }
+}
+:root:not([data-theme="dark"]) .thinking .bulb { animation-name: bulb-light; }
+.thinking span:last-child { animation: think-word 1.3s ease-in-out infinite; }
+@keyframes think-word { 0%, 62%, 100% { opacity: .5; } 74%, 86% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .thinking .bulb, .thinking span:last-child { animation: none; opacity: 1; }
+}
 details.step { margin: 0 0 8px; border-left: 3px solid var(--accent); padding: 2px 0 2px 12px; color: var(--fg2); }
 details.step.bad { border-left-color: var(--err); }
 details.step summary { cursor: pointer; font-size: 13px; color: var(--fg3); user-select: none; overflow-wrap: anywhere; }
@@ -262,10 +275,10 @@ dialog h2 { margin: 0 0 14px; font-size: 17px; }
 </dialog>
 <dialog id="askFolder">
   <form method="dialog">
-    <h2>Allow folder access?</h2>
+    <h2 id="askTitle">Allow folder access?</h2>
     <p id="askText"></p>
     <code id="askPath"></code>
-    <p class="help">It is outside the folder Strata was started with. Allowing it lasts until Strata stops. A file it replaces is backed up first. It can delete a file only in a folder you allow for writing.</p>
+    <p class="help" id="askHelp">It is outside the folder Strata was started with. Allowing it lasts until Strata stops. A file it replaces is backed up first. It can delete a file only in a folder you allow for writing.</p>
     <div class="dialog-row">
       <button class="btn" value="no">Don't allow</button>
       <span class="end">
@@ -464,7 +477,13 @@ function splitThink(t) {
     return { think: t.slice(open >= 0 ? open + 7 : 0, close).trim(), answer: t.slice(close + 8).replace(/^\s+/, ""), thinking: false };
   }
   if (open >= 0 && t.slice(0, open).trim() === "") return { think: t.slice(open + 7).trim(), answer: "", thinking: true };
+  // the opening tag is still arriving, so it is not shown as the reply
+  const lead = t.trim();
+  if (open < 0 && close < 0 && lead.startsWith("<") && "<think>".startsWith(lead)) return { think: "", answer: "", thinking: true };
   return { think: "", answer: t, thinking: false };
+}
+function thinkingHtml() {
+  return '<div class="thinking" role="status"><span class="bulb" aria-hidden="true"></span><span>Thinking</span></div>';
 }
 
 // ---------- rendering ----------
@@ -586,7 +605,10 @@ const STEP = { calculate: "Calculated", get_time: "Checked the time", list_files
   fetch_url: "Fetched", run_code: "Ran", search_page: "Searched", read_part: "Read",
   convert_units: "Converted", date_calc: "Worked out", count_text: "Counted", web_search: "Searched the web for",
   wikipedia: "Looked up", weather: "Checked the weather in", write_file: "Wrote", edit_file: "Edited", make_folder: "Made folder",
-  delete_file: "Deleted", rename_file: "Renamed", terminal: "Ran", ssh: "Ran over SSH on", mcp_call: "Called" };
+  delete_file: "Deleted", rename_file: "Renamed", terminal: "Ran", ssh: "Ran over SSH on", mcp_call: "Called",
+  mcp_install: "Install", mcp_list: "Listed extra tools", mcp_remove: "Removed",
+  plugin_install: "Add plugin", plugin_list: "Listed plugins", plugin_remove: "Removed plugin",
+  read_skill: "Read skill", read_agent: "Read agent" };
 function oneLine(s, n) {
   s = String(s || "").replace(/\s+/g, " ").trim();
   return s.length > n ? s.slice(0, n) + "…" : s;
@@ -601,12 +623,16 @@ function stepHtml(s) {
   if (s.name === "terminal") what = oneLine(a.command || a.code, 72);
   if (s.name === "ssh") what = (a.target || "") + (a.command ? ": " + oneLine(a.command, 56) : "");
   if (s.name === "mcp_call") what = (a.server || "") + "/" + (a.tool || "");
+  if (s.name === "mcp_install") what = (a.name || "") + (a.command ? " (" + a.command + ")" : "");
+  if (s.name === "mcp_remove") what = a.name || "";
+  if (s.name === "plugin_install") what = a.path || a.name || "";
+  if (s.name === "plugin_remove" || s.name === "read_skill" || s.name === "read_agent") what = a.name || "";
   // page ids (p1) mean little to a reader: name the page from the result
   const src = ((s.result || "").match(/^(?:Page|Parts of page|No part of page) \S+ \((.*?)\)/) || [])[1];
   if (s.name === "search_page") what = (src || "page " + (a.page || "")) + " for \u201c" + (a.words || a.query || "") + "\u201d";
   if (s.name === "read_part") what = "part " + (a.part || "") + " of " + (src || "page " + (a.page || ""));
-  const failed = String(s.result || "").startsWith("error:");
-  const label = s.ask ? "Needs permission: " + s.ask.folder
+  const failed = !s.ask && String(s.result || "").startsWith("error:");
+  const label = s.ask ? "Needs permission: " + (s.ask.plugin ? "add plugin " + s.ask.plugin : s.ask.install ? "install " + s.ask.install : s.ask.folder)
     : (failed ? "Failed · " : "") + (STEP[s.name] || s.name) + (what ? " " + what : "") + (s.name === "list_files" && !a.path ? " the folder" : "");
   let code = s.name === "run_code" && a.code ? esc(a.code) + "\n\n→ " : "";
   if ((s.name === "terminal" || s.name === "ssh") && (a.command || a.code)) code = esc(a.command || a.code) + "\n\n→ ";
@@ -656,11 +682,8 @@ function assistantHtml(m) {
   const answer = unwrapProse(raw);
   let h = "";
   if (m.steps) h += m.steps.map(stepHtml).join("");
-  if (think) {
-    const live = m.pending && thinking;
-    h += '<details class="think"' + (live ? " open" : "") + "><summary>" + (live ? "Thinking…" : "Thought process") +
-      '</summary><div class="md">' + md(think) + "</div></details>";
-  }
+  // the reasoning stays out of the thread; only a small flashing marker shows while it is happening
+  if (m.pending && !answer && (thinking || think)) h += thinkingHtml();
   if (answer) h += '<div class="md">' + md(answer) + "</div>";
   if (m.pending && !m.content) h += '<div class="typing"><span></span><span></span><span></span>' + (m.slow ? "<em>Loading the model…</em>" : "") + "</div>";
   if (m.stopped) h += '<div class="note">Stopped.</div>';
@@ -888,30 +911,60 @@ async function reply(chat) {
 // allow it, Strata is told and the answer is made again, now with access.
 function askFolder(chat, msg, a) {
   const d = $("#askFolder");
-  $("#askText").textContent = a.write ? "The model wants to read and write files in:" : "The model wants to read files in:";
-  $("#askPath").textContent = a.folder;
-  $("#askRead").className = "btn" + (a.write ? "" : " primary");
-  $("#askWrite").className = "btn" + (a.write ? " primary" : "");
+  const read = $("#askRead");
+  const write = $("#askWrite");
+  if (a.plugin || a.install) {
+    const plugin = !!a.plugin;
+    $("#askTitle").textContent = plugin ? "Add this plugin?" : "Install this tool?";
+    $("#askText").textContent = plugin
+      ? "It adds skills and commands from this folder, and may start a local tool. A yes keeps it:"
+      : "It runs on this computer, and a yes keeps it for later chats:";
+    $("#askPath").textContent = a.command || a.plugin || a.install;
+    $("#askHelp").textContent = plugin
+      ? "Nothing from it runs until you add it. Don't allow leaves it out."
+      : "Nothing starts until you install it. Don't allow leaves it uninstalled.";
+    read.hidden = true;
+    write.hidden = false;
+    write.textContent = plugin ? "Add plugin" : "Install";
+    write.value = "install";
+    write.className = "btn primary";
+  } else {
+    $("#askTitle").textContent = "Allow folder access?";
+    $("#askText").textContent = a.write ? "The model wants to read and write files in:" : "The model wants to read files in:";
+    $("#askPath").textContent = a.folder;
+    $("#askHelp").textContent = "It is outside the folder Strata was started with. Allowing it lasts until Strata stops. A file it replaces is backed up first. It can delete a file only in a folder you allow for writing.";
+    read.hidden = false;
+    write.hidden = false;
+    read.textContent = "Allow reading";
+    read.value = "read";
+    write.textContent = "Allow reading and writing";
+    write.value = "write";
+    read.className = "btn" + (a.write ? "" : " primary");
+    write.className = "btn" + (a.write ? " primary" : "");
+  }
   d.returnValue = "";
   d.onclose = async () => {
     const v = d.returnValue;
-    if (v !== "read" && v !== "write") return;
+    if (v !== "read" && v !== "write" && v !== "install") return;
     try {
+      const body = a.plugin ? { plugin: a.plugin } : a.install ? { install: a.install } : { folder: a.folder, write: v === "write" };
       const r = await fetch("/api/strata/allow", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ folder: a.folder, write: v === "write" }),
+        body: JSON.stringify(body),
       });
       const j = await r.json();
       if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
-      toast((v === "write" ? "Reading and writing allowed: " : "Reading allowed: ") + j.folder);
+      if (a.plugin) toast("Added " + (j.plugin || a.plugin));
+      else if (a.install) toast("Installed " + (j.install || a.install));
+      else toast((v === "write" ? "Reading and writing allowed: " : "Reading allowed: ") + j.folder);
       if (!busy && chat.messages[chat.messages.length - 1] === msg) regenerate(chat);
     } catch (e) {
       toast("Not allowed: " + (e.message || e));
     }
   };
   d.showModal();
-  (a.write ? $("#askWrite") : $("#askRead")).focus();
+  (a.plugin || a.install || a.write ? write : read).focus();
 }
 
 function stop() { if (busy) busy.ctrl.abort(); }

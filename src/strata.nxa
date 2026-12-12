@@ -127,6 +127,15 @@ fn usage() {
     io.println("  strata sessions [rm <name>]       saved sessions");
     io.println("  strata serve [model]              HTTP API on 127.0.0.1, compatible with Ollama's and");
     io.println("                                    OpenAI's (/api/chat, /v1/chat/completions, ...)");
+    io.println("  strata mcp list                    extra tools saved in mcp.json");
+    io.println("  strata mcp add <name> <command> [args...]");
+    io.println("                                    install a local MCP server (stdio), like Claude");
+    io.println("  strata mcp remove <name>          forget an extra tool and stop it");
+    io.println("  strata plugin list                 plugins saved in plugins.json");
+    io.println("  strata plugin add <folder>         install a plugin (Claude's layout:");
+    io.println("                                    skills, commands, agents, local MCP)");
+    io.println("  strata plugin remove <name>");
+    io.println("  strata plugin enable|disable <name>");
     io.println("");
     io.println("<model> is a .gguf file or an Ollama model name, e.g. qwen2.5-coder:7b");
     io.println("");
@@ -152,10 +161,10 @@ fn usage() {
     io.println("  --prompt-tokens N     bench prompt length (512)");
     io.println("  -p, --port N          serve: port (11435; Ollama itself uses 11434)");
     io.println("  --origins LIST        serve: browser origins allowed besides local pages, comma-separated (* = any)");
-    io.println("  --tools LIST          built-in tools for chat and serve: calc, time, text, files, write, web, code, ssh, mcp;");
-    io.println("                        default = calc,time,text,files; all; none");
+    io.println("  --tools LIST          built-in tools for chat and serve: calc, time, text, files, write, web, code, ssh, mcp, plugins;");
+    io.println("                        default = calc,time,text,files,mcp,plugins; all; none");
     io.println("  --tools-dir DIRS      folders the files and code tools may use (the current folder)");
-    io.println("  --mcp FILE            mcp.json for the mcp tool (else the shared folder, or KrakenCode/Strata config)");
+    io.println("  --mcp FILE            mcp.json for extra tools (else the shared folder, or KrakenCode/Strata config)");
     io.println("  -v, --verbose         timings and memory after each answer");
 }
 
@@ -546,6 +555,7 @@ fn cmd_chat(o: *Opts): Result[void] {
         let project = len(tc.roots) > 0 ? tc.roots[0] : os.cwd();
         mcp_boot(tc.mcp_path, project);
     }
+    if (tc.plugins) { plug_boot(); }
     io.eprintln(term.dim(f"{e.m.name} on {device_line(&e)} | format {e.tp.name} | loaded in {e.load_ms:.0} ms"));
     let tools_on = tools.any(&tc) && e.tp.format != chat.RAW;
     let tdefs = tools.defs(&tc);
@@ -618,6 +628,7 @@ fn cmd_chat(o: *Opts): Result[void] {
                 io.println("  /stats         context and chat memory in use");
                 io.println("  /history       the conversation so far");
                 io.println("  /system TEXT   set the system prompt (before the first message)");
+                io.println("  /plugins       plugins that are installed");
                 io.println("  \"\"\"            start and end a multi-line message");
                 continue;
             }
@@ -649,8 +660,17 @@ fn cmd_chat(o: *Opts): Result[void] {
                 io.println(term.dim("system prompt set"));
                 continue;
             }
-            io.println(term.dim("unknown command; /help lists them"));
-            continue;
+            if (msg == "/plugins") {
+                io.println(plug_list_text());
+                continue;
+            }
+            // A plugin slash command becomes its instructions (and any !`command` it runs).
+            let exp = plug_expand(msg);
+            if (exp == "") {
+                io.println(term.dim("unknown command; /help lists them"));
+                continue;
+            }
+            msg = exp;
         }
         let first = e.kv.n == 0;
         let sys = system;
@@ -2008,23 +2028,37 @@ fn extra_for(g: *Gen, tdefs: Json, builtin: []string, tc: *ToolCfg): string {
     return extra;
 }
 
-// A folder the last tool call was refused for, as {"folder", "write"} for the
-// step the page shows (it then asks the user), or null. It is kept in
-// srv.pending: only such folders can be allowed through /api/strata/allow.
+// A folder the last tool call was refused for, as {"folder", "write"}, or an
+// install the page should confirm, as {"install"} or {"plugin"}. It is kept in
+// srv.pending: only those can be allowed through /api/strata/allow.
 fn take_ask(srv: *Server): Json {
     if (len(srv.tc.asked) == 0) { return json.null(); }
     let k = srv.tc.asked[len(srv.tc.asked) - 1];
     for (x in srv.tc.asked) { if (!srv.pending.contains(x)) { srv.pending.push(x); } }
     srv.tc.asked.clear();
     let a = json.object();
+    if (k.starts_with("p ")) {
+        let name = k.substring(2, -1);
+        a.set("plugin", json.string(name));
+        a.set("command", json.string(plug_wait_line()));
+        io.eprintln(term.dim("  the user is asked to add plugin " + name));
+        return a;
+    }
+    if (k.starts_with("i ")) {
+        let name = k.substring(2, -1);
+        a.set("install", json.string(name));
+        a.set("command", json.string(mcp_wait_line()));
+        io.eprintln(term.dim("  the user is asked to install " + name));
+        return a;
+    }
     a.set("folder", json.string(k.substring(2, -1)));
     a.set("write", json.bool(k.starts_with("w ")));
     io.eprintln(term.dim("  the user is asked to allow " + k.substring(2, -1)));
     return a;
 }
 
-// POST /api/strata/allow {"folder", "write"}: the user allowed a folder the model
-// asked for, for reading only or for writing too, until Strata stops. Only
+// POST /api/strata/allow {"folder", "write"} or {"install"}: the user allowed a
+// folder, or an extra tool, that the model asked for. Only
 // Strata's own chat page may send it (its Origin is this server), and only for a
 // folder a tool call was refused for: another site or program in the browser
 // cannot widen what the tools reach.
@@ -2033,6 +2067,38 @@ fn handle_allow(srv: *Server, req: HttpRequest, j: Json): int {
     let h = api.header(req, "Host");
     if (o == "" || h == "" || o != "http://" + h || !api.local_origin(o)) {
         return api.reply_error(req, 403, "only Strata's chat page can allow a folder");
+    }
+    if (j.has("plugin")) {
+        let name = j.get("plugin").as_string();
+        if (!srv.pending.contains("p " + name)) {
+            return api.reply_error(req, 403, "the model has not asked to add that plugin");
+        }
+        let msg = plug_finish(name);
+        let keep_p: []string;
+        for (x in srv.pending) { if (x != "p " + name) { keep_p.push(x); } }
+        srv.pending = keep_p;
+        if (msg.starts_with("error:")) { return api.reply_error(req, 400, msg.substring(7, -1)); }
+        io.eprintln(term.dim("  " + msg));
+        let out_p = json.object();
+        out_p.set("plugin", json.string(name));
+        out_p.set("message", json.string(msg));
+        return api.reply_json(req, 200, out_p);
+    }
+    if (j.has("install")) {
+        let name = j.get("install").as_string();
+        if (!srv.pending.contains("i " + name)) {
+            return api.reply_error(req, 403, "the model has not asked to install that tool");
+        }
+        let msg = mcp_finish();
+        let keep_i: []string;
+        for (x in srv.pending) { if (x != "i " + name) { keep_i.push(x); } }
+        srv.pending = keep_i;
+        if (msg.starts_with("error:")) { return api.reply_error(req, 400, msg.substring(7, -1)); }
+        io.eprintln(term.dim("  " + msg));
+        let out_i = json.object();
+        out_i.set("install", json.string(name));
+        out_i.set("message", json.string(msg));
+        return api.reply_json(req, 200, out_i);
     }
     let folder = j.get("folder").as_string();
     let write = j.has("write") && j.get("write").is_bool() && j.get("write").as_bool();
@@ -2212,6 +2278,8 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
         // relative paths start in the allowed folder this chat names last, if any
         let all_text = "";
         let ms = j.get("messages");
+        plug_expand_last(ms);
+        j.set("messages", ms);
         if (ms.is_array()) { for (k, ms.len()) { all_text += content_text(ms.get(k).get("content")) + "\n"; } }
         srv.tc.cwd = tools.conversation_folder(&srv.tc, all_text);
         let r = render_chat(&e.tp, j.get("messages"), extra_for(&g, tdefs, builtin, &srv.tc));
@@ -2844,6 +2912,7 @@ fn cmd_serve(o: *Opts): Result[void] {
         let project = len(srv.tc.roots) > 0 ? srv.tc.roots[0] : os.cwd();
         mcp_boot(srv.tc.mcp_path, project);
     }
+    if (srv.tc.plugins) { plug_boot(); }
     if (o.model != "") { ensure_model(&srv, o.model)?; }
     let lr = http.localhost(o.port);
     if (!lr.ok()) {
@@ -2871,6 +2940,84 @@ fn cmd_serve(o: *Opts): Result[void] {
     return ok();
 }
 
+fn cmd_mcp(o: *Opts): Result[void] {
+    if (len(o.rest) < 2) { return err("strata mcp list | add <name> <command> [args...] | remove <name>"); }
+    let sub = o.rest[1];
+    let project = os.cwd();
+    let path = mcp_config_for_write(o.mcp, project);
+    if (sub == "list" || sub == "ls") {
+        let saved = mcp_saved_list(path);
+        if (saved.len() == 0) { io.println("No extra tools installed (" + path + ")."); }
+        else { io.println(saved); }
+        return ok();
+    }
+    if (sub == "remove" || sub == "rm") {
+        if (len(o.rest) < 3) { return err("strata mcp remove <name>"); }
+        let msg = mcp_remove(path, o.rest[2]);
+        if (msg.starts_with("error:")) { return err(msg.substring(7, -1)); }
+        io.println(msg);
+        return ok();
+    }
+    if (sub == "add" || sub == "install") {
+        if (len(o.rest) < 4) { return err("strata mcp add <name> <command> [args...]"); }
+        let name = o.rest[2];
+        if (!mcp_name_ok(name)) { return err("the tool name must be letters, digits, dot, _ or -"); }
+        let command = o.rest[3];
+        let bad = mcp_cmd_ok(command);
+        if (bad != "") { return err(bad.substring(7, -1)); }
+        let args = json.array();
+        for (i, len(o.rest) - 4) { args.push(json.string(o.rest[i + 4])); }
+        let bad_args = mcp_args_ok(args);
+        if (bad_args != "") { return err(bad_args.substring(7, -1)); }
+        let msg = mcp_begin(path, name, command, args, project);
+        if (msg.starts_with("error:")) { return err(msg.substring(7, -1)); }
+        io.println(msg);
+        mcp_shutdown();
+        return ok();
+    }
+    return err("strata mcp list | add <name> <command> [args...] | remove <name>");
+}
+
+fn cmd_plugin(o: *Opts): Result[void] {
+    if (len(o.rest) < 2) { return err("strata plugin list | add <folder> | remove <name> | enable <name> | disable <name>"); }
+    let sub = o.rest[1];
+    if (sub == "list" || sub == "ls") {
+        io.println(plug_list_text());
+        return ok();
+    }
+    if (sub == "remove" || sub == "rm" || sub == "uninstall") {
+        if (len(o.rest) < 3) { return err("strata plugin remove <name>"); }
+        let msg = plug_remove(o.rest[2]);
+        if (msg.starts_with("error:")) { return err(msg.substring(7, -1)); }
+        io.println(msg);
+        return ok();
+    }
+    if (sub == "disable") {
+        if (len(o.rest) < 3) { return err("strata plugin disable <name>"); }
+        let msg = plug_set_enabled(o.rest[2], false);
+        if (msg.starts_with("error:")) { return err(msg.substring(7, -1)); }
+        io.println(msg);
+        return ok();
+    }
+    if (sub == "enable") {
+        if (len(o.rest) < 3) { return err("strata plugin enable <name>"); }
+        let msg = plug_set_enabled(o.rest[2], true);
+        if (msg.starts_with("error:")) { return err(msg.substring(7, -1)); }
+        io.println(msg);
+        mcp_shutdown();
+        return ok();
+    }
+    if (sub == "add" || sub == "install") {
+        if (len(o.rest) < 3) { return err("strata plugin add <folder>"); }
+        let msg = plug_commit(o.rest[2]);
+        if (msg.starts_with("error:")) { return err(msg.substring(7, -1)); }
+        io.println(msg);
+        mcp_shutdown();
+        return ok();
+    }
+    return err("strata plugin list | add <folder> | remove <name> | enable <name> | disable <name>");
+}
+
 fn main(args: []string): int {
     let r = parse_args(args);
     if (!r.ok()) { io.eprintln("strata: " + r.error()); return 2; }
@@ -2884,6 +3031,8 @@ fn main(args: []string): int {
     else if (o.cmd == "list" || o.cmd == "ls") { res = cmd_list(&o); }
     else if (o.cmd == "sessions") { res = cmd_sessions(&o); }
     else if (o.cmd == "serve") { res = cmd_serve(&o); }
+    else if (o.cmd == "mcp") { res = cmd_mcp(&o); }
+    else if (o.cmd == "plugin" || o.cmd == "plugins") { res = cmd_plugin(&o); }
     else if (o.cmd == "version" || o.cmd == "--version") { io.println("strata " + VERSION); return 0; }
     else { io.eprintln("strata: unknown command '" + o.cmd + "'"); usage(); return 2; }
     if (!res.ok()) { io.eprintln("strata: " + res.error()); return 1; }

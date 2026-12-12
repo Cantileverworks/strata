@@ -1,0 +1,644 @@
+// Plugins, in the layout Claude uses. A plugin is a folder:
+//
+//   .claude-plugin/plugin.json     name, description, version
+//   skills/<name>/SKILL.md         guidance the model reads when it applies
+//   commands/<name>.md             a slash command: the user types /name
+//   agents/<name>.md               a role the model can take up
+//   .mcp.json                      local MCP servers (stdio). A url server is skipped.
+//   hooks/                         recorded, not run: Strata has no hook events
+//
+// Installed plugins are remembered in %APPDATA%/Strata/plugins.json as a path,
+// not a copy. They load when chat or serve starts. The user is asked before a
+// plugin is added from the chat, because it can start a program.
+
+let plug_items: []PlugItem;
+let plug_meta: []PlugMeta;
+let plug_procs: []PlugProc;
+let plug_booted = false;
+let plug_registry_override = "";
+let plug_wait_name = "";
+let plug_wait_path = "";
+
+struct PlugItem {
+    kind: string;         // skill, command, or agent
+    plugin: string;
+    name: string;
+    description: string;
+    path: string;
+    slash: bool;          // the user can type /name
+    model: bool;          // read_skill may return it
+}
+
+struct PlugMeta {
+    name: string;
+    path: string;
+    description: string;
+    version: string;
+}
+
+struct PlugProc {
+    plugin: string;
+    server: string;
+}
+
+fn plug_set_registry(path: string) { plug_registry_override = path; }
+
+fn plug_registry_file(): string {
+    if (plug_registry_override != "") { return plug_registry_override; }
+    let app = os.config_dir();
+    if (len(app) == 0) { return ""; }
+    let dir = file.join(app, "Strata");
+    if (file.isdir(dir) == 0) { file.mkdir(dir); }
+    return file.join(dir, "plugins.json");
+}
+
+fn plug_parent(path: string): string {
+    let a = path.last_index_of("/");
+    let b = path.last_index_of("\\");
+    if (b > a) { a = b; }
+    if (a <= 0) { return ""; }
+    return path.substring(0, a);
+}
+
+fn plug_base(path: string): string {
+    let a = path.last_index_of("/");
+    let b = path.last_index_of("\\");
+    if (b > a) { a = b; }
+    if (a < 0) { return path; }
+    return path.substring(a + 1, -1);
+}
+
+fn plug_replace(text: string, find: string, repl: string): string {
+    if (find == "") { return text; }
+    let out = "";
+    let rest = text;
+    while (true) {
+        let i = rest.index_of(find, 0);
+        if (i < 0) { return out + rest; }
+        out = out + rest.substring(0, i) + repl;
+        rest = rest.substring(i + len(find), -1);
+    }
+    return out;
+}
+
+fn plug_clip(s: string, n: int): string {
+    let t = "";
+    for (p in s.split("\n")) {
+        let piece = plug_replace(p.trim(), "\r", "");
+        if (piece == "") { continue; }
+        if (t != "") { t = t + " "; }
+        t = t + piece;
+    }
+    if (len(t) > n) { return t.substring(0, n) + "..."; }
+    return t;
+}
+
+// Where the frontmatter ends and the body begins, or -1 when there is none.
+fn plug_front_end(text: string): int {
+    if (!text.starts_with("---")) { return -1; }
+    let i = 3;
+    if (len(text) > 3 && text.substring(3, 1) == "\r") { i = 4; }
+    if (len(text) <= i || text.substring(i, 1) != "\n") { return -1; }
+    i = i + 1;
+    let close = text.index_of("\n---", i);
+    if (close < 0) { return -1; }
+    let b = close + 4;
+    if (len(text) > b && text.substring(b, 1) == "\r") { b = b + 1; }
+    if (len(text) > b && text.substring(b, 1) == "\n") { b = b + 1; }
+    return b;
+}
+
+fn plug_head(text: string): string {
+    let b = plug_front_end(text);
+    if (b < 0) { return ""; }
+    let i = 3;
+    if (len(text) > 3 && text.substring(3, 1) == "\r") { i = 4; }
+    i = i + 1;
+    let close = text.index_of("\n---", i);
+    return text.substring(i, close - i);
+}
+
+fn plug_body(text: string): string {
+    let b = plug_front_end(text);
+    if (b < 0) { return text; }
+    return text.substring(b, -1);
+}
+
+fn plug_field(head: string, key: string): string {
+    let prefix = key + ":";
+    for (line in head.split("\n")) {
+        let t = plug_replace(line.trim(), "\r", "");
+        if (!t.starts_with(prefix)) { continue; }
+        let v = t.substring(len(prefix), -1).trim();
+        if (len(v) >= 2 && v.starts_with("\"") && v.ends_with("\"")) { v = v.substring(1, len(v) - 2); }
+        if (len(v) >= 2 && v.starts_with("'") && v.ends_with("'")) { v = v.substring(1, len(v) - 2); }
+        return v;
+    }
+    return "";
+}
+
+fn plug_yes(head: string, key: string): bool {
+    let v = plug_field(head, key).lower();
+    return v == "true" || v == "yes" || v == "1";
+}
+
+fn plug_manifest_path(dir: string): string {
+    let nested = file.join(file.join(dir, ".claude-plugin"), "plugin.json");
+    if (file.isfile(nested) == 1) { return nested; }
+    let flat = file.join(dir, "plugin.json");
+    if (file.isfile(flat) == 1) { return flat; }
+    return "";
+}
+
+fn plug_manifest(dir: string): Json {
+    let p = plug_manifest_path(dir);
+    if (p == "") { return json.null(); }
+    let j = json.parse(file.read(p));
+    if (!j.ok() || !j.is_object()) { return json.null(); }
+    return j;
+}
+
+fn plug_manifest_name(dir: string): string {
+    let j = plug_manifest(dir);
+    if (!j.is_object()) { return "error: that folder has no .claude-plugin/plugin.json"; }
+    let name = j.get("name").as_string().trim();
+    if (name == "") { name = plug_base(dir); }
+    if (!mcp_name_ok(name)) { return "error: the plugin name must be letters, digits, dot, _ or -"; }
+    return name;
+}
+
+fn plug_read_registry(): Json {
+    let path = plug_registry_file();
+    let empty = json.object();
+    empty.set("plugins", json.object());
+    if (path == "" || file.isfile(path) != 1) { return empty; }
+    let j = json.parse(file.read(path));
+    if (!j.ok() || !j.is_object()) { return empty; }
+    if (!j.get("plugins").is_object()) { j.set("plugins", json.object()); }
+    return j;
+}
+
+fn plug_write_registry(root: Json): string {
+    let path = plug_registry_file();
+    if (path == "") { return "cannot find a place to save plugins"; }
+    let dir = plug_parent(path);
+    if (dir != "" && file.isdir(dir) == 0) { file.mkdir(dir); }
+    if (file.write(path, json.stringify(root, 1)) == 0) { return "cannot write " + path; }
+    return "";
+}
+
+fn plug_registered(name: string): bool {
+    let reg = plug_read_registry().get("plugins");
+    return reg.is_object() && reg.has(name);
+}
+
+fn plug_in_memory(name: string): bool {
+    for (m in plug_meta) { if (m.name == name) { return true; } }
+    return false;
+}
+
+fn plug_entry_enabled(e: Json): bool {
+    if (!e.has("enabled") || !e.get("enabled").is_bool()) { return true; }
+    return e.get("enabled").as_bool();
+}
+
+fn plug_registry_put(name: string, path: string, enabled: bool): string {
+    let root = plug_read_registry();
+    let reg = root.get("plugins");
+    let e = json.object();
+    e.set("path", json.string(path));
+    e.set("enabled", json.bool(enabled));
+    reg.set(name, e);
+    root.set("plugins", reg);
+    return plug_write_registry(root);
+}
+
+fn plug_registry_drop(name: string): string {
+    let root = plug_read_registry();
+    let reg = root.get("plugins");
+    if (!reg.is_object() || !reg.has(name)) { return ""; }
+    let next = json.object();
+    for (k in reg.keys()) {
+        if (k != name) { next.set(k, reg.get(k)); }
+    }
+    root.set("plugins", next);
+    return plug_write_registry(root);
+}
+
+fn plug_has_name(kind: string, name: string): bool {
+    for (it in plug_items) { if (it.kind == kind && it.name == name) { return true; } }
+    return false;
+}
+
+fn plug_count(kind: string): int {
+    let n = 0;
+    for (it in plug_items) { if (kind == "" || it.kind == kind) { n = n + 1; } }
+    return n;
+}
+
+// Adds one markdown file. A skill is for the model unless its frontmatter says
+// disable-model-invocation. A command is only a slash command. An agent is a
+// role, also available as /name.
+fn plug_add_file(plugin: string, kind: string, fallback: string, path: string): string {
+    if (file.isfile(path) != 1) { return ""; }
+    let head = plug_head(file.read(path));
+    let name = plug_field(head, "name").trim();
+    if (name == "") { name = fallback; }
+    if (!mcp_name_ok(name)) { return " Skipped " + fallback + " (its name must be letters, digits, dot, _ or -)."; }
+    if (plug_has_name(kind, name)) { return " Skipped duplicate " + name + "."; }
+    let slash = true;
+    let model = false;
+    if (kind == "skill") {
+        model = !plug_yes(head, "disable-model-invocation");
+        let listed = plug_field(head, "user-invocable").lower();
+        if (listed == "false" || listed == "no" || listed == "0") { slash = false; }
+    } else if (kind == "command") {
+        let listed = plug_field(head, "user-invocable").lower();
+        if (listed == "false" || listed == "no" || listed == "0") { slash = false; }
+    }
+    let it = PlugItem {};
+    it.kind = kind;
+    it.plugin = plugin;
+    it.name = name;
+    it.description = plug_field(head, "description");
+    it.path = path;
+    it.slash = slash;
+    it.model = model;
+    plug_items.push(it);
+    return "";
+}
+
+fn plug_scan(dir: string, plugin: string): string {
+    let notes = "";
+    let skills = file.join(dir, "skills");
+    if (file.isdir(skills) == 1) {
+        for (n in file.list(skills)) {
+            if (n == "." || n == ".." || n == "") { continue; }
+            let md = file.join(file.join(skills, n), "SKILL.md");
+            if (file.isfile(md) != 1) { continue; }
+            notes = notes + plug_add_file(plugin, "skill", n, md);
+        }
+    }
+    let commands = file.join(dir, "commands");
+    if (file.isdir(commands) == 1) {
+        for (n in file.list(commands)) {
+            if (n == "." || n == ".." || !n.lower().ends_with(".md")) { continue; }
+            notes = notes + plug_add_file(plugin, "command", n.substring(0, len(n) - 3), file.join(commands, n));
+        }
+    }
+    let agents = file.join(dir, "agents");
+    if (file.isdir(agents) == 1) {
+        for (n in file.list(agents)) {
+            if (n == "." || n == ".." || !n.lower().ends_with(".md")) { continue; }
+            notes = notes + plug_add_file(plugin, "agent", n.substring(0, len(n) - 3), file.join(agents, n));
+        }
+    }
+    return notes;
+}
+
+fn plug_has_hooks(dir: string): bool {
+    if (file.isdir(file.join(dir, "hooks")) == 1) { return true; }
+    if (file.isfile(file.join(dir, "hooks.json")) == 1) { return true; }
+    return false;
+}
+
+fn plug_server_up(name: string): bool {
+    for (s in mcp_servers) { if (s.name == name && s.proc > 0) { return true; } }
+    return false;
+}
+
+fn plug_mcp_map(dir: string): Json {
+    let p = file.join(dir, ".mcp.json");
+    if (file.isfile(p) != 1) { return json.object(); }
+    let j = json.parse(file.read(p));
+    if (!j.ok() || !j.is_object()) { return json.object(); }
+    if (j.has("mcpServers") && j.get("mcpServers").is_object()) { return j.get("mcpServers"); }
+    return j;
+}
+
+// Starts the plugin's stdio servers when start is set. A url server is named and
+// skipped either way: Strata only speaks MCP over a local process.
+fn plug_start_servers(dir: string, plugin: string, start: bool): string {
+    let servers = plug_mcp_map(dir);
+    if (!servers.is_object()) { return ""; }
+    let notes = "";
+    for (key in servers.keys()) {
+        let conf = servers.get(key);
+        if (!conf.is_object()) { continue; }
+        if (conf.has("disabled") && conf.get("disabled").is_bool() && conf.get("disabled").as_bool()) { continue; }
+        let command = conf.get("command").as_string().trim();
+        if (command == "") {
+            if (conf.get("url").as_string() != "" || conf.get("type").as_string() == "http") {
+                notes = notes + " Skipped url server " + key + ".";
+            }
+            continue;
+        }
+        if (!start) { continue; }
+        let bad = mcp_cmd_ok(command);
+        if (bad != "") { notes = notes + " Skipped " + key + " (" + bad.substring(7, -1) + ")."; continue; }
+        let use = key;
+        if (!mcp_name_ok(use)) { use = plugin + "__" + key; }
+        if (!mcp_name_ok(use)) { notes = notes + " Skipped " + key + " (its name is not usable)."; continue; }
+        if (plug_server_up(use)) {
+            let alt = plugin + "__" + key;
+            if (mcp_name_ok(alt) && !plug_server_up(alt)) { use = alt; }
+            else { notes = notes + " " + key + " is already running."; continue; }
+        }
+        let args = conf.get("args");
+        if (!args.is_array()) { args = json.array(); }
+        let saved: []string;
+        mcp_env_apply(conf, &saved);
+        let started = mcp_start_server(use, command, args, dir);
+        mcp_env_restore(saved);
+        if (!started) {
+            mcp_stop_named(use);
+            notes = notes + " " + use + " did not start.";
+            continue;
+        }
+        let proc = PlugProc {};
+        proc.plugin = plugin;
+        proc.server = use;
+        plug_procs.push(proc);
+        notes = notes + " Started MCP server " + use + ".";
+    }
+    return notes;
+}
+
+fn plug_summary(name: string): string {
+    let ns = 0;
+    let nc = 0;
+    let na = 0;
+    for (it in plug_items) {
+        if (it.plugin != name) { continue; }
+        if (it.kind == "skill") { ns = ns + 1; }
+        else if (it.kind == "command") { nc = nc + 1; }
+        else if (it.kind == "agent") { na = na + 1; }
+    }
+    let desc = "";
+    for (m in plug_meta) { if (m.name == name) { desc = m.description; } }
+    let s = "Loaded " + name;
+    if (desc != "") { s = s + " (" + plug_clip(desc, 120) + ")"; }
+    s = s + ". " + f"{ns} skills, {nc} commands, {na} agents.";
+    s = s + " A skill is read with read_skill when it applies. A command runs when the user types /name.";
+    return s;
+}
+
+// Reads the folder into this session. start launches its local MCP servers.
+fn plug_load_dir(dir0: string, start: bool): string {
+    let dir: string = st_realpath(dir0);
+    if (dir == "" || file.isdir(dir) == 0) { return "error: no such folder"; }
+    let name = plug_manifest_name(dir);
+    if (name.starts_with("error:")) { return name; }
+    if (plug_in_memory(name)) {
+        let extra = "";
+        if (start) { extra = plug_start_servers(dir, name, true); }
+        return plug_summary(name) + extra;
+    }
+    let man = plug_manifest(dir);
+    let meta = PlugMeta {};
+    meta.name = name;
+    meta.path = dir;
+    meta.description = man.get("description").as_string();
+    meta.version = man.get("version").as_string();
+    plug_meta.push(meta);
+    let notes = plug_scan(dir, name);
+    if (plug_has_hooks(dir)) { notes = notes + " Hooks in this plugin are not run."; }
+    notes = notes + plug_start_servers(dir, name, start);
+    return plug_summary(name) + notes;
+}
+
+fn plug_stop(name: string) {
+    let kept: []PlugProc;
+    for (p in plug_procs) {
+        if (p.plugin == name) { mcp_stop_named(p.server); }
+        else { kept.push(p); }
+    }
+    plug_procs = kept;
+}
+
+fn plug_drop_memory(name: string) {
+    let kept_i: []PlugItem;
+    for (it in plug_items) { if (it.plugin != name) { kept_i.push(it); } }
+    plug_items = kept_i;
+    let kept_m: []PlugMeta;
+    for (m in plug_meta) { if (m.name != name) { kept_m.push(m); } }
+    plug_meta = kept_m;
+}
+
+fn plug_commit(dir0: string): string {
+    let dir: string = st_realpath(dir0);
+    if (dir == "" || file.isdir(dir) == 0) { return "error: no such folder"; }
+    let name = plug_manifest_name(dir);
+    if (name.starts_with("error:")) { return name; }
+    if (plug_registered(name)) { return "error: " + name + " is already installed (remove it first)"; }
+    let msg = plug_load_dir(dir, true);
+    if (msg.starts_with("error:")) { return msg; }
+    let w = plug_registry_put(name, dir, true);
+    if (w != "") {
+        plug_stop(name);
+        plug_drop_memory(name);
+        return "error: " + w;
+    }
+    return msg + " Saved in " + plug_registry_file() + ".";
+}
+
+fn plug_remove(name0: string): string {
+    let name = name0.trim();
+    if (!plug_registered(name) && !plug_in_memory(name)) { return "error: no plugin called " + name; }
+    plug_stop(name);
+    plug_drop_memory(name);
+    let w = plug_registry_drop(name);
+    if (w != "") { return "error: " + w; }
+    return "Removed " + name + ". Its folder was left in place.";
+}
+
+fn plug_set_enabled(name0: string, on: bool): string {
+    let name = name0.trim();
+    let root = plug_read_registry();
+    let reg = root.get("plugins");
+    if (!reg.is_object() || !reg.has(name)) { return "error: no plugin called " + name; }
+    let e = reg.get(name);
+    e.set("enabled", json.bool(on));
+    reg.set(name, e);
+    root.set("plugins", reg);
+    let w = plug_write_registry(root);
+    if (w != "") { return "error: " + w; }
+    if (!on) {
+        plug_stop(name);
+        plug_drop_memory(name);
+        return "Disabled " + name + ". It stays installed; strata plugin enable turns it back on.";
+    }
+    let path = e.get("path").as_string();
+    return plug_load_dir(path, true);
+}
+
+fn plug_list_text(): string {
+    let reg = plug_read_registry().get("plugins");
+    if (!reg.is_object() || len(reg.keys()) == 0) {
+        return "No plugins installed (" + plug_registry_file() + ").";
+    }
+    let s = "";
+    for (k in reg.keys()) {
+        let e = reg.get(k);
+        let on = "enabled";
+        if (!plug_entry_enabled(e)) { on = "disabled"; }
+        if (s != "") { s = s + "\n"; }
+        s = s + k + "  " + on + "  " + e.get("path").as_string();
+    }
+    return s;
+}
+
+fn plug_boot() {
+    if (plug_booted) { return; }
+    plug_booted = true;
+    let reg = plug_read_registry().get("plugins");
+    if (!reg.is_object()) { return; }
+    for (k in reg.keys()) {
+        let e = reg.get(k);
+        if (!plug_entry_enabled(e)) { continue; }
+        let path = e.get("path").as_string();
+        if (path == "" || file.isdir(path) == 0) {
+            io.eprintln("plugin: " + k + " is missing (" + path + ")");
+            continue;
+        }
+        let msg = plug_load_dir(path, true);
+        if (msg.starts_with("error:")) { io.eprintln("plugin: " + msg.substring(7, -1)); }
+        else { io.eprintln("plugin +" + k); }
+    }
+}
+
+// What the system prompt says about plugins. Descriptions only: the model
+// calls read_skill or read_agent for the full text, so a long skill stays out
+// of every turn.
+fn plug_hint(): string {
+    if (len(plug_meta) == 0) {
+        return "No plugins are installed. A plugin is a folder with .claude-plugin/plugin.json, the same layout Claude uses: skills, slash commands, agents, and sometimes a local MCP server in .mcp.json. When the user asks to add one, call plugin_install with that folder. A url server inside it is skipped.";
+    }
+    let s = "Plugins:";
+    for (m in plug_meta) {
+        s = s + " " + m.name;
+        if (m.description != "") { s = s + " (" + plug_clip(m.description, 100) + ")"; }
+        s = s + ".";
+    }
+    let skills = "";
+    let cmds = "";
+    let agents = "";
+    let shown = 0;
+    for (it in plug_items) {
+        if (it.kind == "skill" && it.model) {
+            if (shown >= 24) { continue; }
+            shown = shown + 1;
+            skills = skills + "\n- " + it.name + ": " + plug_clip(it.description, 160);
+        } else if (it.kind == "command" && it.slash) {
+            cmds = cmds + "\n- /" + it.name + ": " + plug_clip(it.description, 120);
+        } else if (it.kind == "agent") {
+            agents = agents + "\n- " + it.name + ": " + plug_clip(it.description, 120);
+        }
+    }
+    if (skills != "") { s = s + "\nSkills (call read_skill with the name when the user's request matches, then follow what it says):" + skills; }
+    if (cmds != "") { s = s + "\nSlash commands (the user types these; when their message is already the command's instructions, follow them):" + cmds; }
+    if (agents != "") { s = s + "\nAgents (call read_agent and follow that role when it fits):" + agents; }
+    s = s + "\nplugin_list shows what is installed. plugin_install adds a plugin folder the user asked for. plugin_remove removes one they asked to remove.";
+    if (len(s) > 6000) { s = s.substring(0, 6000) + "\n..."; }
+    return s;
+}
+
+fn plug_read(kind: string, name0: string): string {
+    let want = name0.trim();
+    if (want.starts_with("/")) { want = want.substring(1, -1).trim(); }
+    for (it in plug_items) {
+        if (it.kind != kind || it.name != want) { continue; }
+        if (kind == "skill" && !it.model) { return "error: " + want + " is a slash command; the user runs it with /" + want; }
+        if (file.isfile(it.path) != 1) { return "error: " + want + " is missing on disk"; }
+        let body = plug_body(file.read(it.path));
+        if (len(body) > 16000) { body = body.substring(0, 16000) + "\n..."; }
+        return body;
+    }
+    if (kind == "skill") { return "error: no skill called " + want + ". plugin_list names the ones installed."; }
+    return "error: no agent called " + want;
+}
+
+fn plug_command_path(name: string): string {
+    for (it in plug_items) { if (it.kind == "command" && it.name == name && it.slash) { return it.path; } }
+    for (it in plug_items) { if (it.kind == "skill" && it.name == name && it.slash) { return it.path; } }
+    for (it in plug_items) { if (it.kind == "agent" && it.name == name && it.slash) { return it.path; } }
+    return "";
+}
+
+fn plug_dir_for(path: string): string {
+    for (it in plug_items) {
+        if (it.path != path) { continue; }
+        for (m in plug_meta) { if (m.name == it.plugin) { return m.path; } }
+    }
+    return "";
+}
+
+// A slash command's body may include !`command`, which Claude runs first and
+// pastes in. Only a command the user typed is expanded, and only a few times.
+fn plug_shells(text: string, cwd: string): string {
+    let out = text;
+    let n = 0;
+    while (n < 6) {
+        let i = out.index_of("!`", 0);
+        if (i < 0) { break; }
+        let j = out.index_of("`", i + 2);
+        if (j < 0) { break; }
+        let cmd = out.substring(i + 2, j - (i + 2)).trim();
+        if (len(cmd) == 0 || len(cmd) > 500) { break; }
+        let got: string = st_run(cmd, cwd, 15000, 4000);
+        out = out.substring(0, i) + got.trim() + out.substring(j + 1, -1);
+        n = n + 1;
+    }
+    return out;
+}
+
+// The text a /name message becomes, or "" when it is not an installed command.
+fn plug_expand(msg: string): string {
+    let t = msg.trim();
+    if (!t.starts_with("/") || t.contains("\n")) { return ""; }
+    let line = t.substring(1, -1).trim();
+    if (line == "") { return ""; }
+    let sp = line.index_of(" ", 0);
+    let name = line;
+    let args = "";
+    if (sp >= 0) {
+        name = line.substring(0, sp);
+        args = line.substring(sp + 1, -1).trim();
+    }
+    if (name == "" || name.contains("/")) { return ""; }
+    let path = plug_command_path(name);
+    if (path == "") { return ""; }
+    let body = plug_replace(plug_body(file.read(path)), "$ARGUMENTS", args);
+    body = plug_shells(body, plug_dir_for(path));
+    if (body.trim() == "") { return "(that command has no instructions)"; }
+    return body;
+}
+
+// The last user message of a request, when it is a slash command.
+fn plug_expand_last(msgs: Json) {
+    if (!msgs.is_array() || msgs.len() == 0) { return; }
+    let i = msgs.len() - 1;
+    while (i >= 0 && msgs.get(i).get("role").as_string() != "user") { i = i - 1; }
+    if (i < 0) { return; }
+    let m = msgs.get(i);
+    let c = m.get("content");
+    if (!c.is_string()) { return; }
+    let exp = plug_expand(c.as_string());
+    if (exp == "") { return; }
+    m.set("content", json.string(exp));
+}
+
+fn plug_stage(name: string, path: string) {
+    plug_wait_name = name;
+    plug_wait_path = path;
+}
+
+fn plug_wait_line(): string { return plug_wait_path; }
+
+fn plug_finish(name: string): string {
+    if (plug_wait_name == "" || name != plug_wait_name) { return "error: nothing is waiting to be added"; }
+    let path = plug_wait_path;
+    plug_wait_name = "";
+    plug_wait_path = "";
+    return plug_commit(path);
+}
