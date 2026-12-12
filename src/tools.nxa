@@ -161,7 +161,7 @@ fn defs(c: *ToolCfg): Json {
     }
     if (c.write) {
         a.push(def("write_file", "Create a text file in the shared folder (folders are made as needed). An existing file is only replaced with mode overwrite, or added to with mode append; the old version is kept as a backup.",
-            "{\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"a file relative to the shared folder, such as notes/todo.txt\"}, \"content\": {\"type\": \"string\", \"description\": \"the whole text of the file\"}, \"mode\": {\"enum\": [\"create\", \"overwrite\", \"append\"], \"description\": \"create (the default) fails if the file exists\"}}, \"required\": [\"path\", \"content\"]}"));
+            "{\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"a file relative to the shared folder, such as notes/todo.txt\"}, \"content\": {\"type\": \"string\", \"description\": \"the whole text of the file, complete and working: every part written out in full, no placeholders\"}, \"mode\": {\"enum\": [\"create\", \"overwrite\", \"append\"], \"description\": \"create (the default) fails if the file exists\"}}, \"required\": [\"path\", \"content\"]}"));
         a.push(def("edit_file", "Change part of a text file in the shared folder: replace one exact piece of its text (it must appear once) with new text. Read the file first to copy the text exactly. To add lines at the end, use write_file with mode append instead.",
             "{\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"find\": {\"type\": \"string\", \"description\": \"the exact text to replace, as it is in the file\"}, \"replace\": {\"type\": \"string\", \"description\": \"the new text (empty to delete)\"}}, \"required\": [\"path\", \"find\", \"replace\"]}"));
         a.push(def("make_folder", "Make a folder (and the folders above it, as needed).",
@@ -801,6 +801,56 @@ fn names_file(text: string): bool {
         if (ok_ext && letter) { return true; }
     }
     return false;
+}
+
+// The one new file a message asks to create ("Write snake.py, a snake game"),
+// to be written as a plain code block rather than inside a JSON call: small
+// models write much less code in a JSON string. "" when it names no file, more
+// than one, a folder too (the path would be unclear), or a file that exists
+// (that is an edit), unless the message replaces it whole.
+fn new_file_target(c: *ToolCfg, text: string): string {
+    if (!c.write || len(c.roots) == 0) { return ""; }
+    let low = " " + text.lower().replace(",", " ").replace(".", " . ") + " ";
+    for (n in [" folder ", " folders ", " directory ", " subfolder ", " dir "]) { if (low.contains(n)) { return ""; } }
+    let found: []string;
+    for (w0 in text.replace("\n", " ").replace("`", " ").replace("\"", " ").replace("'", " ").replace(",", " ").replace("(", " ").replace(")", " ").split(" ")) {
+        let w = w0.trim();
+        while (w.ends_with(".") || w.ends_with(":") || w.ends_with("?") || w.ends_with("!")) { w = w.substring(0, len(w) - 1); }
+        if (w.contains("://") || len(w) < 3) { continue; }
+        let dot = w.last_index_of(".");
+        if (dot <= 0 || dot == len(w) - 1) { continue; }
+        let ext = w.substring(dot + 1, -1);
+        if (len(ext) > 6) { continue; }
+        let ok_ext = true;
+        let letter = false;
+        for (i, len(ext)) {
+            let ch = ext[i];
+            if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) { letter = true; }
+            else if (!(ch >= '0' && ch <= '9')) { ok_ext = false; }
+        }
+        if (!ok_ext || !letter || found.contains(w)) { continue; }
+        // "e.g", "i.e", version numbers and the like are not files
+        if (["e.g", "i.e", "etc", "vs"].contains(w.lower())) { continue; }
+        found.push(w);
+    }
+    if (len(found) != 1) { return ""; }
+    let f = found[0];
+    let cand = f;
+    if (!is_absolute(f)) { cand = file.join(base(c), f); }
+    if (file.isdir(cand) == 1) { return ""; }
+    if (file.isfile(cand) == 1 && whole_file_target(text) != f) { return ""; }
+    return f;
+}
+
+// The code fence language for a file name (what a model writes after ```).
+fn fence_lang(path: string): string {
+    let dot = path.last_index_of(".");
+    if (dot < 0) { return ""; }
+    let ext = path.substring(dot + 1, -1).lower();
+    let names = ["py", "js", "ts", "md", "sh", "rb", "rs", "cs", "kt", "yml", "txt", "htm", "h", "hpp", "ps1", "nxa"];
+    let langs = ["python", "javascript", "typescript", "markdown", "bash", "ruby", "rust", "csharp", "kotlin", "yaml", "text", "html", "c", "cpp", "powershell", "nexa"];
+    for (i, len(names)) { if (ext == names[i]) { return langs[i]; } }
+    return ext;
 }
 
 // A short yes: "yes", "Yes please.", "sure, go ahead", "ok do it".

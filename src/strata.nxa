@@ -44,6 +44,7 @@ struct Opts {
     repeat_last_n: int = 64;
     seed: long = 0;
     ctx: int = 4096;
+    ctx_set: bool;             // -c given: no tools default
     threads: int = 0;
     gpu_layers: int = -1;      // -1: all that fit, 0: CPU only
     vram_reserve: int = 256;   // MiB left free for the desktop and other programs
@@ -101,6 +102,7 @@ struct Gen {
     seed: long;
     n_predict: int;
     stops: []string;
+    block: string;       // the reply is begun as this code fence ("```python\n") and ends with the block
     json: bool;           // the reply must be a JSON object (format / response_format)
     schema: string;       // a JSON schema the reply should follow (asked for in the prompt)
     tools: bool;          // tools were given: <tool_call> blocks are JSON-checked and parsed
@@ -129,7 +131,7 @@ fn usage() {
     io.println("  -n, --predict N       tokens to generate (default: until the model stops)");
     io.println("  --temp T              temperature (0.8; 0 = greedy)");
     io.println("  --top-k K  --top-p P  --min-p P  --repeat-penalty R  --repeat-last-n N  --seed S");
-    io.println("  -c, --ctx N           context length in tokens (4096)");
+    io.println("  -c, --ctx N           context length in tokens (4096; 16384 for serve and chat with tools)");
     io.println("  --system TEXT         system prompt");
     io.println("  --template NAME       chat format: chatml, llama3, llama2, mistral, phi3, raw");
     io.println("  --raw                 no chat format: the prompt goes in as is");
@@ -170,7 +172,7 @@ fn parse_args(args: []string): Result[Opts] {
         else if (a == "--repeat-penalty") { o.repeat_penalty = io.to_float(v); }
         else if (a == "--repeat-last-n") { o.repeat_last_n = io.to_int(v); }
         else if (a == "--seed") { o.seed = (long)io.to_int(v); }
-        else if (a == "-c" || a == "--ctx") { o.ctx = io.to_int(v); }
+        else if (a == "-c" || a == "--ctx") { o.ctx = io.to_int(v); o.ctx_set = true; }
         else if (a == "-t" || a == "--threads") { o.threads = io.to_int(v); }
         else if (a == "-ngl" || a == "--gpu-layers") { o.gpu_layers = io.to_int(v); }
         else if (a == "--vram-reserve") { o.vram_reserve = io.to_int(v); }
@@ -218,6 +220,10 @@ fn parse_args(args: []string): Result[Opts] {
         }
         o.prompt = p;
     }
+    // Built-in tools take ~2200 tokens of descriptions, and results come in on
+    // top: at 4096 a few messages left no room for them. Older context lives in
+    // RAM (the tiers), so 16K costs little VRAM.
+    if (!o.ctx_set && (o.cmd == "serve" || o.cmd == "chat") && o.tools != "none") { o.ctx = 16384; }
     if (o.ctx < 256) { o.ctx = 256; }
     return ok(o);
 }
@@ -1262,11 +1268,14 @@ fn forced_root(h: long, g: *Gen): int {
         st_json_node_lit(h, name, raw, len(raw));
     }
     let args = -1;
-    if (len(g.force) == 1) {
+    let ps: []string;
+    for (n in g.force) {
         for (i, len(g.tool_names)) {
-            if (g.tool_names[i] == g.force[0] && g.tool_params[i] != "") { args = schema_root(h, g.tool_params[i]); }
+            if (g.tool_names[i] == n && g.tool_params[i] != "") { ps.push(g.tool_params[i]); }
         }
     }
+    if (len(ps) == 1) { args = schema_root(h, ps[0]); }
+    else if (len(ps) > 1) { args = schema_root(h, merged_params(ps)); }
     if (args < 0) {
         args = st_json_node_new(h);
         st_json_node_set(h, args, 1, -1, 0, -1);
@@ -1275,6 +1284,56 @@ fn forced_root(h: long, g: *Gen): int {
     st_json_node_key(h, root, "\"arguments\"", 11, args, 1);
     st_json_node_set(h, root, 1, -1, 0, -1);
     return root;
+}
+
+// A code block that is really a write call (the tool list primes some models to
+// write {"name": "write_file", "arguments": {...}} even inside a file's block):
+// the file text it carries. Anything else is the file text itself.
+fn call_body(code: string): string {
+    let t = code.trim();
+    if (!t.starts_with("{") || !t.contains("\"name\"")) { return code; }
+    let e = object_end(t, 0);
+    if (e > 0) { t = t.substring(0, e); }   // a stray brace after it is ignored
+    let j: Json = json.parse(t);
+    if (!j.ok() || !j.is_object()) { j = json.parse(relax_json(t)); }
+    if (!j.ok() || !j.is_object()) { return code; }
+    let n = j.get("name").as_string();
+    let a = j.get("arguments");
+    if (!a.is_object() || (n != "write_file" && n != "edit_file")) { return code; }
+    if (a.get("content").is_string()) { return a.get("content").as_string(); }
+    if (n == "edit_file" && a.get("find").as_string() == "" && a.get("replace").is_string()) { return a.get("replace").as_string(); }
+    return code;
+}
+
+// One parameter schema for several tools (the JSON checker has no "one of"):
+// every tool's properties, required only where all of them require it. Keys
+// stay closed, so a forced call cannot fill its arguments with made-up keys.
+fn merged_params(ps: []string): string {
+    let props = json.object();
+    let req: []string;
+    let first = true;
+    for (p in ps) {
+        let s: Json = json.parse(p);
+        if (!s.ok() || !s.is_object()) { continue; }
+        let pr = s.get("properties");
+        if (pr.is_object()) { for (k in pr.keys()) { if (!props.has(k)) { props.set(k, pr.get(k)); } } }
+        let r = s.get("required");
+        let mine: []string;
+        if (r.is_array()) { for (i, r.len()) { mine.push(r.get(i).as_string()); } }
+        if (first) { req = mine; first = false; }
+        else {
+            let keep: []string;
+            for (x in req) { if (mine.contains(x)) { keep.push(x); } }
+            req = keep;
+        }
+    }
+    let out = json.object();
+    out.set("type", json.string("object"));
+    out.set("properties", props);
+    let ra = json.array();
+    for (x in req) { ra.push(json.string(x)); }
+    out.set("required", ra);
+    return json.stringify(out);
 }
 
 fn tool_call_root(h: long, g: *Gen): int {
@@ -1411,9 +1470,12 @@ fn ensure_jc(srv: *Server) {
 fn complete(srv: *Server, text: string, g: *Gen, kind: int, name: string, id: string, st: *Stream, streaming: bool): Outcome {
     let e = &srv.e;
     let out = Outcome { reason: "stop" };
-    let forced = g.tools && len(g.force) > 0;
+    let blockm = g.block != "";
+    let tools_on = g.tools && !blockm;   // a file written as a code block: no calls in it
+    let forced = tools_on && len(g.force) > 0;
     let ptext = text;
     if (forced) { ptext = text + "<tool_call>\n"; }   // the reply is begun as a call
+    if (blockm) { ptext = text + g.block; }           // or as the file's code block
     let toks: []int;
     if (e.tk.add_bos && e.tk.bos >= 0) { toks.push(e.tk.bos); }
     for (t in tokenizer.encode(&e.tk, ptext, true)) { toks.push(t); }
@@ -1460,19 +1522,21 @@ fn complete(srv: *Server, text: string, g: *Gen, kind: int, name: string, id: st
     let call_at = -1;      // where the first call starts: nothing from there is streamed as text
     let scan = 0;          // where to look for the next call
     let jroot = -1;   // the schema the JSON follows (-1: any object)
-    if (g.json || g.tools) {
+    if (g.json || tools_on) {
         ensure_jc(srv);
         st_json_schema_clear(srv.jc);
         if (forced) { jroot = forced_root(srv.jc, g); }
-        else if (g.tools) { jroot = tool_call_root(srv.jc, g); }
+        else if (tools_on) { jroot = tool_call_root(srv.jc, g); }
         else if (g.schema != "") { jroot = schema_root(srv.jc, g.schema); }
     }
     if (g.json && !g.tools) { st_json_reset(srv.jc, jroot, 0); jc_on = true; }
     if (forced) { st_json_reset(srv.jc, jroot, 0); jc_on = true; }
-    if (g.tools && len(tag) - 1 > hold) { hold = len(tag) - 1; }
+    if (tools_on && len(tag) - 1 > hold) { hold = len(tag) - 1; }
+    if (blockm && hold < 4) { hold = 4; }
     let d = tokenizer.Detok {};
     let all = "";
     if (forced) { all = "<tool_call>\n"; call_at = 0; }
+    if (blockm) { all = g.block; }
     let emitted = 0;
     let first = true;
     let t1: float = st_now_ms();
@@ -1494,7 +1558,7 @@ fn complete(srv: *Server, text: string, g: *Gen, kind: int, name: string, id: st
                 if (!g.tools || forced) { json_end = true; }   // a forced call is the whole reply
                 scan = len(all);
             }
-        } else if (g.tools) {
+        } else if (tools_on) {
             let at = all.index_of(tag, scan);
             if (at >= 0) {
                 if (call_at < 0) { call_at = at; }
@@ -1520,11 +1584,15 @@ fn complete(srv: *Server, text: string, g: *Gen, kind: int, name: string, id: st
             break;
         }
         if (json_end) { out.reason = "stop"; break; }
+        if (blockm) {   // the block's closing fence ends the reply
+            let close = all.index_of("\n```", len(g.block) - 1);
+            if (close >= 0) { all = all.substring(0, close + 4); out.reason = "stop"; break; }
+        }
         let safe = len(all) - hold;
         if (call_at >= 0 && safe > call_at) { safe = call_at; }
         // what may be a call written some other way is held back: the handler
         // sends what is left once the calls are read
-        if (g.tools) {
+        if (tools_on) {
             let h = call_hold(all);
             if (safe > h) { safe = h; }
         }
@@ -2082,6 +2150,8 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
     // instead of writing it: the first reply is then a write_file or edit_file call.
     // (the user's message: the last one, or the one before the files it named were read)
     // A short yes to a reply that offered to write a file asks for it too.
+    let block_path = "";
+    let block_whole = false;
     let umsg = "";
     let offer = "";
     if (msgs.is_array() && round <= 1) {
@@ -2099,7 +2169,15 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
     }
     if (builtin.contains("write_file") && umsg != "") {
         let said_yes = offer != "" && tools.affirmative(umsg) && tools.offers_write(&srv.tc, offer);
-        if (tools.write_intent(&srv.tc, umsg) || said_yes) {
+        let nf = "";
+        if (tools.write_intent(&srv.tc, umsg)) { nf = tools.new_file_target(&srv.tc, umsg); }
+        if (nf != "") {
+            // a new file named in the message: written as a code block, then saved
+            g.block = "```" + tools.fence_lang(nf) + "\n";
+            block_path = nf;
+            block_whole = tools.whole_file_target(umsg) == nf;
+            io.eprintln(term.dim("  the message asks for a new file, " + nf + ": the reply is its code block, then saved"));
+        } else if (tools.write_intent(&srv.tc, umsg) || said_yes) {
             g.force.push("write_file");
             if (builtin.contains("edit_file") && tools.whole_file_target(umsg) == "") { g.force.push("edit_file"); }
             // a file named too: write_file makes its folders, so no folder-only call
@@ -2122,6 +2200,27 @@ fn handle_generate(srv: *Server, req: HttpRequest, j: Json, kind: int): int {
         let rp = split_reply(o1.text, &g);
         rp_content = rp.get("content").as_string();
         let calls = rp.get("calls");
+        if (g.block != "") {
+            // the file's code block, written as if the model had called write_file
+            let code = o1.text.substring(len(g.block), -1);
+            if (code.ends_with("\n```")) { code = code.substring(0, len(code) - 4); }
+            code = call_body(code);
+            rp_content = o1.text;
+            calls = json.array();
+            if (code.trim() != "" && o1.reason == "stop") {
+                let a = json.object();
+                a.set("path", json.string(block_path));
+                a.set("content", json.string(code + "\n"));
+                if (block_whole) { a.set("mode", json.string("overwrite")); } else { a.set("mode", json.string("create")); }
+                let fcall = json.object();
+                fcall.set("name", json.string("write_file"));
+                fcall.set("arguments", a);
+                let c1 = json.object();
+                c1.set("function", fcall);
+                calls.push(c1);
+            }
+            g.block = "";
+        }
         if (streaming && g.tools && o1.reason != "disconnected" && len(rp_content) > o1.emitted) {
             api.send(&st, chunk_for(kind, name, id, rp_content.substring(o1.emitted, -1), o1.emitted == 0));
         }

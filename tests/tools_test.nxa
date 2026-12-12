@@ -226,6 +226,14 @@ fn main(args: []string): int {
     if (!tools.write_intent(&w, "Make a folder inside of that directory called Tests")) { io.println("FAIL intent folder"); fails++; }
     if (tools.names_file("Make a folder inside of C:\\Users\\Zachary\\Desktop\\Strata-Tests called Tests")) { io.println("FAIL folder only names a file"); fails++; }
     if (!tools.names_file("Make a folder called notes with a file inside it named ideas.md")) { io.println("FAIL folder and file"); fails++; }
+    check("new file target", tools.new_file_target(&w, "Make a snake game in Python with pygame in snake.py"), "snake.py");
+    check("new file existing is an edit", tools.new_file_target(&w, "Add a line to notes.txt"), "");
+    check("new file replace whole", tools.new_file_target(&w, "Replace notes.txt with a list of fruits"), "notes.txt");
+    check("new file two names", tools.new_file_target(&w, "Write a.py and b.py"), "");
+    check("new file with folder", tools.new_file_target(&w, "Make a folder notes with ideas.md in it"), "");
+    check("new file e.g.", tools.new_file_target(&w, "Write todo.py, e.g. with add and list"), "todo.py");
+    check("fence py", tools.fence_lang("snake.py"), "python");
+    check("fence html", tools.fence_lang("site/index.html"), "html");
     has("folder made", tools.make_folder(&w, "Tests"), "Made the folder ");
     if (file.isdir(file.join(wd, "Tests")) == 0) { io.println("FAIL folder not on disk"); fails++; }
     has("folder exists", tools.make_folder(&w, "Tests/"), "already exists; nothing was changed");
